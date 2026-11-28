@@ -57,7 +57,10 @@ test('transient preparation retries are bounded and never run before retry time'
   await scheduler.tick(); await scheduler.idle(); assert.equal(calls, 1);
   f.time(f.store.data.jobs[job.id].retryAt); await scheduler.tick(); await scheduler.idle();
   f.time(f.store.data.jobs[job.id].retryAt); await scheduler.tick(); await scheduler.idle();
-  assert.equal(calls, 3); assert.equal(f.store.data.jobs[job.id].status, 'failed');
+  assert.equal(calls, 3); assert.equal(f.store.data.jobs[job.id].status, 'prewarm_wait');
+  assert.equal(f.operations.summary(job.date).failed, 0);
+  f.time(job.releaseAt); await scheduler.tick(); await scheduler.idle();
+  assert.equal(f.store.data.jobs[job.id].status, 'failed');
 });
 test('commit can retry only before saving; uncertain saves never resubmit', async () => {
   for (const enterSaving of [false, true]) {

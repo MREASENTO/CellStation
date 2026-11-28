@@ -4,7 +4,7 @@ const make = (tag, cls, text) => { const e = document.createElement(tag); if (cl
 const day = ms => new Date(ms + 28800000).toISOString().slice(0, 10);
 const fmt = (ms, full = false) => Number.isFinite(Number(ms)) ? new Date(Number(ms) + 28800000).toISOString().slice(full ? 0 : 11, 23).replace('T', ' ') : '—';
 const identity = a => a.accountOwner || a.owner || a.username || a.accountLabel || '未分配账号';
-const labels = { queued:'等待准备', preparing:'登录准备中', ready:'等待开放', saving:'正在保存', success:'预约成功', already_exists:'已存在', failed:'执行失败', needs_review:'需核对', missed:'已错过', retrying:'等待重试', skipped:'已跳过', disabled:'未分配', planned:'计划中' };
+const labels = { queued:'等待准备', preparing:'登录准备中', ready:'等待开放', prewarm_wait:'预热未完成', saving:'正在保存', success:'预约成功', already_exists:'已存在', failed:'执行失败', needs_review:'需核对', missed:'已错过', retrying:'等待重试', skipped:'已跳过', disabled:'未分配', planned:'计划中' };
 const reviewBusy = new Set();
 let batchStartPending=false;
 const batchActive=()=>['running','cancelling'].includes(state?.rebookingBatch?.state);
@@ -17,7 +17,7 @@ function reviewActions(job) {
   for(const [mode,text]of [['rebook','重新预约'],['recheck','重新核对'],['open','打开网页核对']]){
     const action=button(text,async()=>{
       if(reviewBusy.has(job.id))return;reviewBusy.add(job.id);action.textContent=mode==='rebook'?'正在重新预约…':mode==='recheck'?'正在核对…':'正在登录…';
-      try{if(mode==='rebook')await window.cellStationFlush();const result=await api('reviews/'+mode,{jobId:job.id,...(mode==='rebook'?{requestId:crypto.randomUUID()}:{})});toast(result.message,false,result.verified||result.ready?'':'review');}
+      try{if(mode==='rebook')await window.cellStationFlush();const result=await api('reviews/'+mode,{jobId:job.id,...(mode==='rebook'?{requestId:crypto.randomUUID()}:{})});toast(result.message,false,result.verified||result.ready||result.status==='not_open'?'':'review');}
       finally{reviewBusy.delete(job.id);action.textContent=text;await refresh();if(view==='reports')loadSummary();}
     });
     const ended=Date.parse(`${job.date}T${job.start}:00+08:00`)<=(state?.serverTime||Date.now());
@@ -26,7 +26,7 @@ function reviewActions(job) {
   }
   return root;
 }
-const steps = { scheduled_session_new:"定时账号登录",scheduled_session_reused:"定时复用登录",scheduled_session_refresh:"定时会话失效重登",scheduled_live_checked:"开放后实时核对", batch_session_new:"批量账号登录",batch_session_reused:"复用登录并确认身份",batch_session_refresh:"会话失效重新登录", manual_rebook_precheck:"重新预约前核对开始",manual_rebook_prechecked:"重新预约前核对完成", manual_rebook_start:"手动重新预约开始",manual_rebook_submit:"手动重新预约保存",manual_rebook_confirmed:"手动重新预约确认",manual_rebook_finished:"手动重新预约处理结束", review_rebook_start:'首次复核后开始补约',review_rebook_empty:'补约前两次空闲核验',review_rebook_submit:'额外补约保存一次',review_rebook_finished:'补约处理结束', server_release_wait:'等待服务器开放', slot_warmed:'时间已提前预选',final_availability_checked:'保存前新日历核对',save_response:'保存响应返回',receipt_warning:'回执生成提示', website_alert:'网站拒绝原因', open_form:'打开表单', form_opened:'表单已打开', prepare_start:'任务开始', browser_open:'后台浏览器就绪', login_page:'登录页加载', captcha_capture:'验证码截图', ocr_start:'OCR开始', ocr_complete:'OCR完成', captcha_refresh:'验证码刷新', login_submit:'提交登录', login_confirmed:'登录成功', equipment_open:'仪器日历加载', availability_checked:'目标周及冲突核对', ready:'准备就绪', release_reached:'到达开放时刻', form_verified:'表单填写与核对', save_click:'调用保存按钮', save_request:'预约保存请求已发送', save_click_returned:'保存点击返回', record_verified:'网站记录核实成功', result_confirmed:'结果确认完成' };
+const steps = { scheduled_session_new:"定时账号登录",scheduled_session_reused:"定时复用登录",scheduled_session_refresh:"定时登录状态恢复",scheduled_live_checked:"开放后实时核对", batch_session_new:"批量账号登录",batch_session_reused:"复用登录并确认身份",batch_session_refresh:"会话失效重新登录", manual_rebook_precheck:"重新预约前核对开始",manual_rebook_prechecked:"重新预约前核对完成", manual_rebook_start:"手动重新预约开始",manual_rebook_submit:"手动重新预约保存",manual_rebook_confirmed:"手动重新预约确认",manual_rebook_finished:"手动重新预约处理结束", review_rebook_start:'首次复核后开始补约',review_rebook_empty:'补约前两次空闲核验',review_rebook_submit:'额外补约保存一次',review_rebook_finished:'补约处理结束', server_release_wait:'等待服务器开放', slot_warmed:'时间已提前预选',final_availability_checked:'保存前新日历核对',save_response:'保存响应返回',receipt_warning:'回执生成提示', website_alert:'网站拒绝原因', open_form:'打开表单', form_opened:'表单已打开', prepare_start:'任务开始', browser_open:'后台浏览器就绪', login_page:'登录页加载', captcha_capture:'验证码截图', ocr_start:'OCR开始', ocr_complete:'OCR完成', captcha_refresh:'验证码刷新', login_submit:'提交登录', login_confirmed:'登录成功', equipment_open:'仪器日历加载', availability_checked:'目标周及冲突核对', ready:'准备就绪', prewarm_incomplete:'预热未完成', release_reached:'到达开放时刻', form_verified:'表单填写与核对', save_click:'调用保存按钮', save_request:'预约保存请求已发送', save_click_returned:'保存点击返回', record_verified:'网站记录核实成功', result_confirmed:'结果确认完成' };
 let state, preview, restoreToken, view = 'overview', controlPending = false, offset = 0;
 let previewRequest = 0, summaryRequest = 0;
 const dateFollow = new DateFollow(), siteDateFollow=new DateFollow(0), dateIds = ['plan-date','summary-date','exclusion-date','assignment-date','site-date'];
@@ -93,9 +93,10 @@ function render() {
   $('#equipment-detail').textContent=`启用 ${state.config.equipments?.filter(e=>e.enabled).length||0} 个设备 · 按列表顺序依次预约 · 备注：cell`;
   $('#equipment-current').textContent='当前：'+state.config.equipment.equipmentName;
   const ss=state.scheduledSessions;$('#scheduled-session-status').textContent=ss?`本次定时预约 · 登录 ${ss.loginAttempts} 次 · 复用 ${ss.reused} 次 · 重登 ${ss.reconnects} 次 · 各时段实时核对`:'';
-  let active = state.jobs.find(j=>j.status==='saving') || state.jobs.find(j=>j.status==='preparing') || state.jobs.find(j=>j.status==='ready') || state.jobs.find(j=>j.status==='retrying');
+  const active = state.jobs.find(j=>j.status==='saving') || state.jobs.find(j=>j.status==='preparing') || state.jobs.find(j=>j.status==='ready') || state.jobs.find(j=>j.status==='retrying') || state.jobs.find(j=>j.status==='prewarm_wait');
+  const activeCaption = active?.status==='prewarm_wait' ? '预热未完成 · 等待开放' : labels[active?.status];
   const selectedCount=state.config.windows.filter(w=>w.enabled).length;
-  let caption = state.pendingStart || controlPending ? '启动检测中' : state.config.enabled ? active ? labels[active.status] : state.jobs.some(j=>j.review?.state==='checking')?'运行中 · 正在核对':state.jobs.some(j=>j.recovery?.state==='waiting')?'运行中 · 等待网站恢复':state.jobs.some(j=>j.status==='needs_review'&&j.review?.state==='waiting')?'运行中 · 等待自动核对':!selectedCount ? '运行中 · 未选择预约窗口' : selectedCount>enabled.length ? '运行中 · 账号不足' : '运行中 · 等待下次开放' : '已暂停 · 不执行预约';
+  let caption = state.pendingStart || controlPending ? '启动检测中' : state.config.enabled ? activeCaption || (state.jobs.some(j=>j.review?.state==='checking')?'运行中 · 正在核对':state.jobs.some(j=>j.recovery?.state==='waiting')?'运行中 · 等待网站恢复':state.jobs.some(j=>j.status==='needs_review'&&j.review?.state==='waiting')?'运行中 · 等待自动核对':!selectedCount ? '运行中 · 未选择预约窗口' : selectedCount>enabled.length ? '运行中 · 账号不足' : '运行中 · 等待下次开放') : '已暂停 · 不执行预约';
   $('#persistent-run-status').textContent=caption;$('#persistent-run-status').dataset.active=String(state.config.enabled);
   const chip=$('#running-state'); chip.textContent=caption; chip.className='state-chip '+((state.pendingStart||controlPending)?'checking':state.config.enabled?(active?.status==='saving'?'saving':'running'):'paused');
   const control=$('#control-button'); control.textContent=(state.pendingStart||controlPending)?'取消启动':state.config.enabled?'暂停调度':'启动调度'; control.disabled=false;
@@ -257,7 +258,9 @@ function renderPlan() {
     const slots=make('div','plan-slots');
     for(const j of list) { const record=info(j),status=record.status,tone=jobTone(record),good=tone==='good',bad=tone==='bad',review=tone==='review',r=make('div','slot-row');
       const indicator=make('span','result-indicator '+tone,good?'✓':bad?'✕':review?'?':'·');indicator.setAttribute('aria-label',good?'预约成功':bad?'预约未成功':review?'预约结果待处理':'尚未执行');
-      r.append(indicator,make('span','',j.start+' – '+j.end),make('span','slot-device',j.equipment?.equipmentName||'设备'),make('span','release','开放于 '+fmt(j.releaseAt).slice(0,5)),make('span','slot-status '+tone,status==='disabled'&&!j.selected?'未勾选':jobLabel(record)));slots.append(r);if(needsAction(record)){const actions=make('div','slot-review-actions');actions.append(reviewActions(record));slots.append(actions);} }
+      const statusText=make('span','slot-status '+tone,status==='disabled'&&!j.selected?'未勾选':jobLabel(record));
+      if(status==='prewarm_wait')statusText.title=record.message;
+      r.append(indicator,make('span','',j.start+' – '+j.end),make('span','slot-device',j.equipment?.equipmentName||'设备'),make('span','release','开放于 '+fmt(j.releaseAt).slice(0,5)),statusText);slots.append(r);if(needsAction(record)){const actions=make('div','slot-review-actions');actions.append(reviewActions(record));slots.append(actions);} }
     group.append(slots);root.append(group);
   }
 }

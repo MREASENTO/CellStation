@@ -2,7 +2,9 @@
 const { generateJobs, windowsFor, shanghaiDate, addDays } = require('./schedule-logic.cjs');
 const { recorder } = require('./timeline.cjs');
 const { slotKey } = require('./equipment.cjs');
+const { safeError } = require('./support-files.cjs');
 const TERMINAL = new Set(['success', 'already_exists', 'failed', 'needs_review', 'missed']);
+const PREWARM_WAIT = 'prewarm_wait';
 const retryable = error => /timeout|timed out|network|ERR_CONNECTION|ERR_NETWORK|ERR_INTERNET|ERR_NAME_NOT_RESOLVED|ECONNRESET|ETIMEDOUT|验证码|OCR|网络|超时/i.test(String(error?.message || error)) && !/占用|冲突|密码错误|账号.*锁定|无效|不匹配|尚未|暂停|超过|禁止.*重试|schema changed/i.test(String(error?.message || error));
 const RECOVERY_INTERVAL = 5 * 60000;
 const recoverable = error => error?.code==='AUTH_EXPIRED'||(/timeout|timed out|network|ERR_|ECONN|ETIMEDOUT|网络|超时|服务器|HTTP 5\d\d|登录未通过|登录准备已超过执行时间/i.test(String(error?.message || error)) && !/占用|冲突|密码错误|账号.*(锁定|禁用|不存在)|验证码\/OCR未通过|OCR 未返回|无效|不匹配|尚未|暂停|禁止.*重试|schema changed/i.test(String(error?.message || error)));
@@ -57,7 +59,11 @@ class Scheduler {
     const normal=this.plan(2),late=config.catchUpEnabled===false?[]:this.catchUpPlan(now);
     const pending = new Map([...normal,...late].map(j => [j.id, j]));
     for (const [id, snapshot] of this.snapshots) pending.set(id, snapshot);
-    for (const record of Object.values(this.store.data.jobs)) if (record.recovery?.state === 'waiting') pending.set(record.id,{...record});
+    for (const record of Object.values(this.store.data.jobs)) {
+      if (record.recovery?.state === 'waiting' || (record.status === PREWARM_WAIT && !pending.has(record.id))) {
+        pending.set(record.id, { ...record });
+      }
+    }
     this.beforeJobs?.(now,[...pending.values()],this.store.data.jobs);
     const startedSlots = new Map(Object.values(this.store.data.jobs).map(j => [slotKey(j), j.id]));
     for (let job of pending.values()) {
@@ -65,6 +71,16 @@ class Scheduler {
       const occupied = slotId && slotId !== job.id;
       if (occupied && !this.snapshots.has(job.id)) continue;
       const record = this.store.data.jobs[job.id];
+      if (record?.status === PREWARM_WAIT) {
+        if (this.busy.has(job.id)) continue;
+        if (this.snapshots.has(job.id) && !this.assignmentMatches(job)) {
+          this.launch(job, () => this.discardPreparation(job));
+        } else if (now >= record.releaseAt) {
+          this.finishPreparationFailure(record, record.prewarmIssue || { message: record.message });
+          this.snapshots.delete(job.id);
+        }
+        continue;
+      }
       if(config.catchUpEnabled===false&&record?.recovery?.origin==='catch-up'&&['waiting','running'].includes(record.recovery.state)){
         if(this.busy.has(job.id))continue;
         const wasPrepared=this.prepared.has(job.id);this.prepared.delete(job.id);this.snapshots.delete(job.id);
@@ -112,7 +128,6 @@ class Scheduler {
       // A replaced task releases its account's browser before another slot uses it.
       if ([...this.activeAccounts].some(([id, accountId]) => id !== job.id && accountId === job.accountId)) continue;
       if (this.externalBusy?.(job.accountId)) continue;
-      const taskConfig = job.runtime?.config || config;
       if (!recovering && job.releaseAt < config.enabledAt) {
         if (record) this.store.job(job, { status: 'missed', message: '上次任务已过期，重新启动后不补约' });
         continue;
@@ -163,18 +178,18 @@ class Scheduler {
     await this.worker.releaseSession?.(job.accountId, job.id);
     this.snapshots.delete(job.id);
     const record = this.store.data.jobs[job.id];
-    if (record && !TERMINAL.has(record.status) && record.status !== 'saving') this.store.job(job, { status: 'queued', retryAt: null, message: '手动分配已修改，旧准备任务已撤下；按新分配处理尚未保存的时段' });
+    if (record && !TERMINAL.has(record.status) && record.status !== 'saving') this.store.job(job, { status: 'queued', retryAt: null, prewarmIssue: null, message: '手动分配已修改，旧准备任务已撤下；按新分配处理尚未保存的时段' });
   }
   async prepare(job) {
     job = this.snapshot(job);
     const otherWindow = Object.entries(this.store.data.bindings).some(([key, accountId]) => key.startsWith(job.date + '|') && key !== `${job.date}|${job.windowId}` && require('./schedule-logic.cjs').assignmentWindows(this.store.data.config,job.date).some(w=>w.id===key.split('|')[1]&&w.enabled) && accountId === job.accountId);
     if (otherWindow) {
-      this.store.job(job, { status: 'failed', recovery:this.finishedRecovery(job,'stopped'), message: '该账号当天已锁定另一个两小时窗口，未跨窗口加约' });
+      this.recordPreparationFailure(job, new Error('该账号当天已锁定另一个两小时窗口，未跨窗口加约'));
       return;
     }
     this.store.data.bindings[`${job.date}|${job.windowId}`] ||= job.accountId;
     const attempts = (this.store.data.jobs[job.id]?.prepareAttempts || 0) + 1;
-    this.store.job(job, { ...job, status: 'preparing', prepareAttempts: attempts, message: `正在提前登录并定位预约页面（第${attempts}次准备）` });
+    this.store.job(job, { ...job, status: 'preparing', prewarmIssue: null, prepareAttempts: attempts, message: `正在登录并定位预约页面（第${attempts}次准备）` });
     try {
       job.onStep?.('prepare_start', '准备任务：配置与账号已固定');
       const result = await this.worker.prepare(job);
@@ -200,14 +215,40 @@ class Scheduler {
       if (!this.assignmentMatches(job)) { await this.discardPreparation(job); return; }
       if(this.store.data.config.catchUpEnabled===false&&this.store.data.jobs[job.id]?.recovery?.origin==='catch-up'){this.store.job(job,{status:'skipped',recovery:{...this.store.data.jobs[job.id].recovery,state:'stopped',stopReason:'disabled'},message:'自动补尝试已关闭'});await this.worker.releaseSession?.(job.accountId,job.id);return;}
       if (!this.store.data.config.enabled) { this.store.job(job, { status: 'queued', recovery:this.pausedRecovery(job), diagnosticId: error.diagnosticId, message: '调度已暂停，未提交' }); return; }
-      if(error.code==='OWNERSHIP_UNCERTAIN'){this.store.job(job,{status:'needs_review',recovery:this.finishedRecovery(job,'stopped'),diagnosticId:error.diagnosticId,message:error.message});return;}
-      if (this.retry(job, error, 'prepare')) return;
-      if (this.deferRecovery(job,error,'prepare')) return;
-      this.store.job(job, { status: 'failed', recovery:this.finishedRecovery(job,'stopped'), diagnosticId: error.diagnosticId, message: String(error.message).slice(0, 800) });
-      this.store.event('error', `${job.date} ${job.start} · ${job.accountLabel} · 准备失败，请查看执行记录`);
+      if (error.code !== 'OWNERSHIP_UNCERTAIN' && this.retry(job, error, 'prepare')) return;
+      this.recordPreparationFailure(job, error);
     }
   }
+  recordPreparationFailure(job, error) {
+    const at = this.clock();
+    const issue = { at, code: error.code, message: safeError(error), diagnosticId: error.diagnosticId };
+    if (at >= job.releaseAt) {
+      this.finishPreparationFailure(job, issue);
+      return;
+    }
+    job.onStep?.('prewarm_incomplete', issue.message);
+    this.store.job(job, {
+      status: PREWARM_WAIT, prewarmIssue: issue, retryAt: null, diagnosticId: issue.diagnosticId,
+      message: `预热未完成，等待预约开放。尚未提交预约。${issue.message}`,
+    });
+  }
+  finishPreparationFailure(job, issue) {
+    if (issue.code === 'OWNERSHIP_UNCERTAIN') {
+      this.store.job(job, {
+        status: 'needs_review', prewarmIssue: null, recovery: this.finishedRecovery(job, 'stopped'),
+        diagnosticId: issue.diagnosticId, message: issue.message,
+      });
+      return;
+    }
+    if (this.deferRecovery(job, issue, 'prepare', issue.at)) return;
+    this.store.job(job, {
+      status: 'failed', prewarmIssue: null, recovery: this.finishedRecovery(job, 'stopped'),
+      diagnosticId: issue.diagnosticId, message: `预约准备未完成，未提交预约。${issue.message}`,
+    });
+    this.store.event('error', `${job.date} ${job.start} · ${job.accountLabel} · 预约准备未完成，请查看执行记录`);
+  }
   async commit(job) {
+    if (this.clock() < job.releaseAt) return;
     try {
       if (!this.store.data.config.enabled) return;
       if (!this.assignmentMatches(job)) { await this.discardPreparation(job); return; }
@@ -221,7 +262,7 @@ class Scheduler {
         if(this.store.data.config.catchUpEnabled===false&&this.store.data.jobs[job.id]?.recovery?.origin==='catch-up'){const error=new Error('自动补尝试已关闭');error.code='CATCH_UP_DISABLED';throw error;}
         if (!this.assignmentMatches(job)) { const error = new Error('手动分配已修改，旧任务未保存'); error.code = 'ASSIGNMENT_CHANGED'; throw error; }
         const savingAt = this.clock();
-        if (savingAt < job.releaseAt) throw new Error('尚未到开放时刻');
+        if (savingAt < job.releaseAt) throw Object.assign(new Error('尚未到开放时刻'), { code: 'BOOKING_NOT_OPEN' });
         if (savingAt > this.deadline(job)) throw new Error('已超过执行窗口');
         this.store.job(job, { status: 'saving', savingAt, delayMs: savingAt - job.releaseAt, message: '正在提交一次预约' });
       });
@@ -233,6 +274,10 @@ class Scheduler {
       this.store.event('result', `${job.date} ${job.start}–${job.end} · ${job.accountLabel} · ${status === 'success' ? '预约成功' : '已存在'}`);
     } catch (error) {
       const uncertain = this.store.data.jobs[job.id]?.status === 'saving';
+      if (!uncertain && error.code === 'BOOKING_NOT_OPEN') {
+        this.store.job(job, { status: 'queued', message: '预约尚未开放，等待按计划执行' });
+        return;
+      }
       if(!uncertain&&error.code==='CATCH_UP_DISABLED'){this.store.job(job,{status:'skipped',recovery:{...this.store.data.jobs[job.id].recovery,state:'stopped',stopReason:'disabled'},message:'自动补尝试已关闭'});return;}
       if (!uncertain && !this.assignmentMatches(job)) { await this.discardPreparation(job); return; }
       if (!uncertain && !this.store.data.config.enabled) { this.store.job(job, { status: 'queued', recovery:this.pausedRecovery(job), message: '调度已暂停，保存未执行' }); return; }
@@ -251,8 +296,9 @@ class Scheduler {
     const retryAt = this.clock() + (count ? 5000 : 2000);
     if (error.retryable === false || !retryable(error) || count >= maxRetries || !this.store.data.config.enabled || retryAt > this.deadline(job)) return false;
     this.prepared.delete(job.id);
-    this.store.job(job, { status: 'retrying', retryAt, retryCount: count + 1, retryLimit: maxRetries, retryPhase: phase, diagnosticId: error.diagnosticId, message: `保存前遇到短暂错误，将有限重试（${count + 1}/${maxRetries}）` });
-    this.store.event('retry', `${job.date} ${job.start} · ${job.accountLabel} · 保存前有限重试${count + 1}/${maxRetries}`);
+    const stage = phase === 'prepare' && this.clock() < job.releaseAt ? '预热' : '保存前';
+    this.store.job(job, { status: 'retrying', retryAt, retryCount: count + 1, retryLimit: maxRetries, retryPhase: phase, diagnosticId: error.diagnosticId, message: `${stage}遇到短暂错误，等待重试（${count + 1}/${maxRetries}）` });
+    this.store.event('retry', `${job.date} ${job.start} · ${job.accountLabel} · ${stage}有限重试${count + 1}/${maxRetries}`);
     return true;
   }
   deadline(job) {
@@ -260,11 +306,11 @@ class Scheduler {
   }
   pausedRecovery(job) { const value=this.store.data.jobs[job.id]?.recovery;return value?{...value,state:'waiting',nextAt:this.clock()+RECOVERY_INTERVAL}:undefined; }
   finishedRecovery(job,state='completed') { const value=this.store.data.jobs[job.id]?.recovery;return value?{...value,state}:undefined; }
-  deferRecovery(job,error,phase) {
-    const record=this.store.data.jobs[job.id],nextAt=this.clock()+RECOVERY_INTERVAL;
-    if(!this.store.data.config.enabled||!recoverable(error)||saveAttempted(record)||nextAt>=Date.parse(`${job.date}T${job.start}:00+08:00`))return false;
+  deferRecovery(job,error,phase,failedAt) {
+    const record=this.store.data.jobs[job.id],now=this.clock(),nextAt=Math.max(now,(failedAt??now)+RECOVERY_INTERVAL);
+    if(!this.store.data.config.enabled||error.code==='CAPTCHA_RETRIES_EXHAUSTED'||!recoverable(error)||saveAttempted(record)||nextAt>=Date.parse(`${job.date}T${job.start}:00+08:00`))return false;
     const recovery={...record?.recovery,state:'waiting',nextAt,phase,attempts:record?.recovery?.attempts||0};
-    this.store.job(job,{status:'failed',recovery,diagnosticId:error.diagnosticId,message:`网站或登录暂不可用，5分钟后重新登录并按原计划预约原时段。${String(error.message).slice(0,400)}`});
+    this.store.job(job,{status:'failed',prewarmIssue:null,recovery,diagnosticId:error.diagnosticId,message:`网站或登录暂不可用，将按5分钟间隔重试原时段。${String(error.message).slice(0,400)}`});
     // An unavailable account is probed once per five minutes, even with several overdue slots.
     for(const other of Object.values(this.store.data.jobs))if(other.id!==job.id&&other.accountId===job.accountId&&other.recovery?.state==='waiting'&&other.recovery.nextAt<nextAt)this.store.job(other,{recovery:{...other.recovery,nextAt}});
     return true;

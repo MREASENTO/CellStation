@@ -22,7 +22,10 @@ function recoverManual(reviews){
   reviews.store.job(job,{status:uncertain||keepReview?'needs_review':'failed',manualRebooking:{...attempt,state:uncertain?'uncertain':'interrupted',finishedAt:now,message},recovery:job.recovery?{...job.recovery,state:'stopped'}:undefined,...(uncertain?{review:uncertainReview(job,attempt,now)}:keepReview?{review:checkedReview(job,attempt,now,'error',message)}:{}),message});
  }
 }
-function result(job){return {verified:['success','already_exists'].includes(job.status),status:job.status,message:job.manualRebooking?.message||job.message};}
+function result(job){
+ const status=job.manualRebooking?.state==='not_open'?'not_open':job.status;
+ return {verified:['success','already_exists'].includes(status),status,message:job.manualRebooking?.message||job.message};
+}
 function rebook(reviews,id,requestId,options={}){
  if(reviews.batchRebooking?.active&&(!options.batchId||reviews.store.data.rebookingBatch?.id!==options.batchId||reviews.store.data.rebookingBatch?.currentJobId!==id))return Promise.reject(new Error('批量重新预约正在处理，请等待完成或停止后再操作'));
  if(typeof id!=='string'||!Object.hasOwn(reviews.store.data.jobs,id)||typeof requestId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId))return Promise.reject(new Error('重新预约请求无效'));
@@ -33,13 +36,19 @@ function rebook(reviews,id,requestId,options={}){
  return reviews.run(id,async()=>{
   const target=reviews.target(id),job=target.job;
   if(!eligibleStates.has(job.status))throw new Error('仅失败、已错过或需核对的记录可重新预约');
+  const plan=reviewPlan(job);
+  const calculatedRelease=(plan.end-target.rules.release.advanceDays*86400)*1000;
+  const releaseAt=Number.isFinite(job.releaseAt)?Math.max(job.releaseAt,calculatedRelease):calculatedRelease;
+  const releaseText=new Date(releaseAt+8*3600000).toISOString().slice(0,16).replace('T',' ');
+  const waiting={verified:false,status:'not_open',releaseAt,message:`预约将于北京时间 ${releaseText} 开放，届时可重新预约。`};
+  if(reviews.clock()<releaseAt)return waiting;
   if(reviews.sessions.has(id)||reviews.otherAccountBusy(target.account.id,id))throw new Error('原账号有核对任务或网页正在使用，请关闭后重试');
   const needsPrecheck=job.status==='needs_review'||options.verifyFirst===true,version=reviews.controlVersion(),gate=(checkTime=true)=>{
-   const live=reviews.store.data.jobs[id],account=reviews.store.data.accounts.find(a=>a.id===target.account.id),plan=reviewPlan(job),now=reviews.clock();
+   const live=reviews.store.data.jobs[id],account=reviews.store.data.accounts.find(a=>a.id===target.account.id),now=reviews.clock();
    if(reviews.closed||reviews.controlVersion()!==version||options.cancelled?.())throw new Error('手动重新预约已取消，未再次提交');
    if(!account||account.username!==target.account.username||account.revision!==target.account.revision)throw new Error('原账号配置已变化，请重新操作');
    if(checkTime&&now>=plan.start*1000)throw new Error('原使用时段已开始，无法重新预约');
-   if(checkTime&&now<(plan.end-target.rules.release.advanceDays*86400)*1000)throw new Error('原时段尚未开放预约');
+   if(checkTime&&now<releaseAt)throw Object.assign(new Error(waiting.message),{code:'BOOKING_NOT_OPEN'});
    if(!reviews.canRun({...job,accountId:target.account.id}))throw new Error('原账号正在执行其他预约，请稍后重试');
    if(!eligibleStates.has(live?.status)||live.manualRebooking?.requestId!==requestId)throw new Error('预约状态已变化，请刷新记录');
   };
@@ -80,6 +89,12 @@ function rebook(reviews,id,requestId,options={}){
    reviews.store.job(job,{status,reservationId:booked.reservationId,confirmedAt,verifiedAt:new Date(confirmedAt).toISOString(),confirmationDelayMs:confirmedAt-job.releaseAt,submissionToConfirmationMs:attempt.submittedAt!==undefined?confirmedAt-attempt.submittedAt:undefined,message,review:job.review||needsPrecheck?{...reviews.store.data.jobs[id].review,state:'verified',stage:'finished',nextAt:null,manualRequired:false,notice:undefined,message}:undefined});
    sessionHealthy=true;
   }catch(error){
+   if(error.code==='BOOKING_NOT_OPEN'&&attempt.submittedAt===undefined){
+    const manualRebooking={...attempt,state:'not_open',finishedAt:reviews.clock(),message:waiting.message};
+    reviews.store.job(job,{status:job.status,review:job.review,recovery:job.recovery,manualRebooking});
+    onStep('manual_rebook_finished',waiting.message);
+    return waiting;
+   }
    const message=safeError(error),diagnosticId=await captureFailure(reviews.root,job,'manual-rebook',error,entry?.page||reviews.sessions.get(id)?.page).catch(()=>undefined);
    patch({state:attempt.submittedAt!==undefined?'uncertain':'failed',finishedAt:reviews.clock(),message});onStep('manual_rebook_finished',message);
    if(attempt.submittedAt!==undefined){

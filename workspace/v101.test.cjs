@@ -50,7 +50,7 @@ test('local runtime and invalid account/window configuration still block schedul
   store.data.accounts[0].passwordCipher = null; await assert.rejects(op.ensureCheck(), /密码/);
   store.data.accounts[0].enabled = false; await assert.rejects(op.ensureCheck(), /账号|窗口/);
 });
-test('actual login failure notifies only after configured retries; later slots recover without restarting scheduling', async () => {
+test('login failure notifies only after configured retries and opening; later slots recover without restarting scheduling', async () => {
   const { root, store } = await fixture(); const messages = [];
   const wechat = new WechatNotifications(path.join(root, 'wechat'), vault, async (_url, options) => { messages.push(new URLSearchParams(options.body).get('desp')); return new Response('{"code":0}'); });
   await wechat.update({ key: 'SCT_fake-key-for-local-tests', enabled: true, failure: true, success: false });
@@ -66,7 +66,12 @@ test('actual login failure notifies only after configured retries; later slots r
     const record = store.data.jobs[jobs[0].id];
     if (record.status === 'retrying') { assert.equal(messages.length, 0); now = record.retryAt; }
   }
-  assert.equal(attempts, 1 + store.data.config.retryPolicy.taskRetries); assert.equal(messages.length, 1);
+  assert.equal(attempts, 1 + store.data.config.retryPolicy.taskRetries);
+  assert.equal(store.data.jobs[jobs[0].id].status, 'prewarm_wait');
+  now = jobs[0].releaseAt - 1;
+  await sc.tick(); await sc.idle(); await wechat.idle(); assert.equal(messages.length, 0);
+  now = jobs[0].releaseAt;
+  await sc.tick(); await sc.idle(); await wechat.idle(); assert.equal(messages.length, 1);
   assert.match(messages[0], /模拟人/); assert.match(messages[0], /08:30–09:00/); assert.match(messages[0], /login/);
   assert.equal(store.data.config.enabled, true); await sc.tick(); await sc.idle(); await wechat.idle(); assert.equal(messages.length, 1);
   fail = false; now = jobs[1].releaseAt - store.data.config.prewarmSeconds * 1000; await sc.tick(); await sc.idle();

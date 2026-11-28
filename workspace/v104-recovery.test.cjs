@@ -7,7 +7,7 @@ async function fixture() {
  await store.saveAccount({username:'original',password:'dummy',enabled:true});store.setRetryPolicy({taskRetries:0,captchaRetries:0});
  let now=Date.parse('2026-10-23T07:00:00+08:00'),offline=true,prepareCount=0,commitCount=0;const targets=[];
  const worker={prepare:async job=>{prepareCount++;targets.push({id:job.id,accountId:job.accountId,date:job.date,start:job.start,end:job.end,equipment:job.equipment});if(offline)throw new Error('network timeout');return{};},commit:async(job,before)=>{commitCount++;await before();return{status:'created',reservationId:88,confirmedAt:now};},releaseSession:async()=>{},close:async()=>{}};
- const scheduler=new Scheduler(store,worker,()=>now),job=scheduler.plan(1)[0];now=job.releaseAt-90000;store.setEnabled(true,now);
+ const scheduler=new Scheduler(store,worker,()=>now),job=scheduler.plan(1)[0];now=job.releaseAt;store.setEnabled(true,now);
  return{store,scheduler,worker,job,targets,clock:()=>now,time:t=>now=t,offline:value=>offline=value,counts:()=>({prepareCount,commitCount})};
 }
 async function tick(f){await f.scheduler.tick();await f.scheduler.idle();}

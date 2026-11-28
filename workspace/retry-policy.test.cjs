@@ -33,8 +33,11 @@ test('scheduler enforces configured additional retries: zero, one and four', asy
     const job = generateJobs(f.store.data.config, f.store.accounts(), '2026-10-22')[0]; f.time(job.releaseAt - 90000); f.store.setEnabled(true, f.clock()); let attempts = 0;
     const scheduler = new Scheduler(f.store, { prepare: async () => { attempts++; throw new Error('network timeout'); } }, f.clock);
     for (let i = 0; i <= limit; i++) { await scheduler.tick(); await scheduler.idle(); const record = f.store.data.jobs[job.id]; if (record.status === 'retrying') f.time(record.retryAt); }
-    assert.equal(attempts, limit + 1); assert.equal(f.store.data.jobs[job.id].status, 'failed'); assert.equal(f.store.data.jobs[job.id].retryCount || 0, limit);
+    assert.equal(attempts, limit + 1); assert.equal(f.store.data.jobs[job.id].status, 'prewarm_wait'); assert.equal(f.store.data.jobs[job.id].retryCount || 0, limit);
     if (limit) assert.equal(f.store.data.jobs[job.id].retryLimit, limit);
+    f.time(job.releaseAt); await scheduler.tick(); await scheduler.idle();
+    assert.equal(f.store.data.jobs[job.id].status, 'failed');
+    assert.equal(attempts, limit + 1);
   }
 });
 test('captcha rejection enforces independent configured refresh counts including zero', async () => {
@@ -57,7 +60,9 @@ test('captcha exhaustion cannot be multiplied by outer task retries', async () =
   const job = generateJobs(f.store.data.config, f.store.accounts(), '2026-10-22')[0]; f.time(job.releaseAt - 90000); f.store.setEnabled(true, f.clock()); let attempts = 0;
   const scheduler = new Scheduler(f.store, { prepare: async () => { attempts++; throw failure; } }, f.clock);
   await scheduler.tick(); await scheduler.idle(); await scheduler.tick(); await scheduler.idle();
-  assert.equal(attempts, 1); assert.equal(f.store.data.jobs[job.id].status, 'failed'); assert.equal(f.store.data.jobs[job.id].retryCount, undefined);
+  assert.equal(attempts, 1); assert.equal(f.store.data.jobs[job.id].status, 'prewarm_wait'); assert.equal(f.store.data.jobs[job.id].retryCount, undefined);
+  f.time(job.releaseAt); await scheduler.tick(); await scheduler.idle();
+  assert.equal(f.store.data.jobs[job.id].status, 'failed'); assert.equal(attempts, 1);
 });
 test('captcha retries stop at job deadline before another refresh or credential submission', async () => {
   for (const unreadable of [true, false]) {

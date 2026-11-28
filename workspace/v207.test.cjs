@@ -17,6 +17,47 @@ test('four normal slots share one login but own four pages and read each slot ag
 test('interleaved accounts have isolated contexts and return to the original login',async()=>{const f=await fixture();try{const a=await f.account('alpha'),b=await f.account('beta');for(const[i,acc]of[a,b,a].entries()){const j=f.add('s'+i,acc,['08:30','08:30','09:00'][i],i===1?52:51);f.time(j.releaseAt-90000);await f.worker.prepare(j);f.time(j.releaseAt);await f.save(j);}assert.equal(f.stats().logins,2);assert.deepEqual(f.saved.map(s=>s.uid),['17','18','17']);assert.equal(f.saved[0].page.context(),f.saved[2].page.context());assert.notEqual(f.saved[0].page.context(),f.saved[1].page.context());}finally{await f.close();}});
 test('multiple prepared devices use separate task pages in one login context and keep independent forms',async()=>{const f=await fixture();try{const a=await f.account('alpha'),one=f.add('one',a),two=f.add('two',a,'08:30',52);await Promise.all([f.worker.prepare(one),f.worker.prepare(two)]);const p1=f.worker.sessions.get(one.id).page,p2=f.worker.sessions.get(two.id).page;assert.notEqual(p1,p2);assert.equal(p1.context(),p2.context());assert.match(p1.url(),/index.51.reserv$/);assert.match(p2.url(),/index.52.reserv$/);f.time(one.releaseAt);await f.save(one);await f.worker.releaseSession(a.id,one.id);assert.equal(p2.isClosed(),false);await f.save(two);assert.equal(f.stats().logins,1);assert.equal(f.stats().saves,2);}finally{await f.close();}});
 test('expired idle login automatically reconnects once before preparing the next slot',async()=>{const f=await fixture();try{const a=await f.account('alpha'),one=f.add('one',a),two=f.add('two',a,'09:00');await f.worker.prepare(one);f.time(one.releaseAt);await f.save(one);f.contexts[0].auth=false;f.time(two.releaseAt-90000);await f.worker.prepare(two);f.time(two.releaseAt);await f.save(two);assert.equal(f.stats().logins,2);assert.equal(f.worker.sessionState().reconnects,1);assert.equal(f.stats().saves,2);}finally{await f.close();}});
+test('a reused page missing its identity renews once and rechecks the slot without a scheduler retry', async () => {
+ const f = await fixture();
+ try {
+  const account = await f.account('alpha');
+  const first = f.add('first', account);
+  const second = f.add('second', account, '09:00');
+  await f.worker.prepare(first);
+  f.time(first.releaseAt);
+  await f.save(first);
+  const oldContext = f.contexts[0];
+  const newPage = oldContext.newPage;
+  oldContext.newPage = async () => {
+   const page = await newPage();
+   const locate = page.locator;
+   page.locator = selector => {
+    if (selector === 'a.user') {
+     return { getAttribute: async () => {
+      const timeout = new Error('locator.getAttribute: Timeout 10000ms exceeded.');
+      timeout.name = 'TimeoutError';
+      throw timeout;
+     } };
+    }
+    if (selector === 'input[name="password"]') return { isVisible: async () => false };
+    return locate(selector);
+   };
+   return page;
+  };
+  f.time(second.releaseAt - 90000);
+  await f.worker.prepare(second);
+  assert.equal(oldContext.closed, true);
+  assert.equal(f.stats().logins, 2);
+  assert.equal(f.worker.sessionState().reconnects, 1);
+  assert.equal(f.store.data.jobs[second.id].retryCount, undefined);
+  f.time(second.releaseAt);
+  await f.save(second);
+  assert.deepEqual(f.reads().filter(row => row.start === second.start).map(row => row.before), [true, false]);
+  assert.equal(f.stats().saves, 2);
+ } finally {
+  await f.close();
+ }
+});
 test('login expiry while waiting for release reconnects and rechecks before one save',async()=>{const f=await fixture();try{const a=await f.account('alpha'),j=f.add('one',a);await f.worker.prepare(j);f.contexts[0].auth=false;f.time(j.releaseAt);await f.save(j);assert.equal(f.stats().logins,2);assert.equal(f.stats().saves,1);assert.equal(f.reads().length,2);assert.equal(f.store.data.jobs[j.id].timeline.some(t=>t.step==='scheduled_session_refresh'),true);}finally{await f.close();}});
 test('an expired AJAX session with stale visible identity still reconnects before submission',async()=>{const f=await fixture();try{const a=await f.account('alpha'),j=f.add('one',a);await f.worker.prepare(j);const p=f.worker.sessions.get(j.id).page;p.staleDom=true;p.context().auth=false;f.time(j.releaseAt);await f.save(j);assert.equal(f.stats().logins,2);assert.equal(f.stats().saves,1);}finally{await f.close();}});
 test('a login redirect while opening the form is reauthenticated before any save',async()=>{const f=await fixture();try{const a=await f.account('alpha'),j=f.add('one',a);await f.worker.prepare(j);const original=f.worker.bookingApi.prepareBooking;let expiredOnce=false;f.worker.bookingApi.prepareBooking=async(page,...args)=>{if(!expiredOnce){expiredOnce=true;page.context().auth=false;page.setUrl('https://healthlab.zs-hospital.sh.cn/cf/main/login');throw Error('form navigation timed out');}return original(page,...args);};f.time(j.releaseAt);await f.save(j);assert.equal(f.stats().logins,2);assert.equal(f.stats().saves,1);assert.equal(f.reads().length,3);}finally{await f.close();}});
@@ -34,7 +75,7 @@ test('captcha failure during renewal is not multiplied by the auth retry loop',a
 test('pausing during reauthentication blocks the restored session before any save',async()=>{const f=await fixture();try{const a=await f.account('alpha'),j=f.add('one',a);await f.worker.prepare(j);f.contexts[0].auth=false;f.login(async()=>f.store.setEnabled(false,f.now()));f.time(j.releaseAt);await assert.rejects(f.save(j),/暂停/);assert.equal(f.stats().saves,0);assert.equal(f.worker.contexts.size,0);}finally{await f.close();}});
 test('scheduler still prepares before release, submits once in order, and reuses normal logins',async()=>{const f=await fixture();let sc;try{const a=await f.account('alpha');for(const[i,start]of['08:30','09:00','09:30','10:00'].entries())f.add('s'+i,a,start);sc=new Scheduler(f.store,f.worker,f.now);sc.plan=()=>f.jobs;for(const[i,j]of f.jobs.entries()){f.time(j.releaseAt-90000);await sc.tick();await sc.idle();assert.equal(f.store.data.jobs[j.id].status,'ready');assert.equal(f.stats().saves,i);if(i===2)f.contexts.at(-1).auth=false;f.time(j.releaseAt);await sc.tick();await sc.idle();assert.equal(f.store.data.jobs[j.id].status,'success');}assert.equal(f.stats().logins,2);assert.equal(f.stats().saves,4);assert.equal(f.worker.sessionState().reconnects,1);}finally{await sc?.stop();await f.close();}});
 test('scheduler routes an uncertain saved result to review without reopening a session or resubmitting',async()=>{const f=await fixture();let sc;try{const a=await f.account('alpha'),j=f.add('one',a);f.commit(async()=>{throw expired();});sc=new Scheduler(f.store,f.worker,f.now);sc.plan=()=>[j];await sc.tick();await sc.idle();f.time(j.releaseAt);await sc.tick();await sc.idle();await sc.tick();await sc.idle();assert.equal(f.store.data.jobs[j.id].status,'needs_review');assert.equal(f.stats().saves,1);assert.equal(f.stats().logins,1);}finally{await sc?.stop();await f.close();}});
-test('failed pre-save reauthentication keeps the original five-minute recovery for the same slot',async()=>{const f=await fixture();let sc;try{const a=await f.account('alpha');f.store.setEquipments([{equipmentId:51,equipmentName:'设备51'}]);const j=f.add('one',a);f.read(async()=>{throw expired();});sc=new Scheduler(f.store,f.worker,f.now);sc.plan=()=>[j];await sc.tick();await sc.idle();const record=f.store.data.jobs[j.id];assert.equal(record.recovery.state,'waiting');assert.equal(record.recovery.nextAt,f.now()+300000);assert.equal(f.stats().saves,0);f.read(async()=>null);f.time(record.recovery.nextAt);await sc.tick();await sc.idle();await sc.tick();await sc.idle();assert.equal(f.store.data.jobs[j.id].status,'success',f.store.data.jobs[j.id].message);assert.equal(f.stats().saves,1);}finally{await sc?.stop();await f.close();}});
+test('failed pre-save reauthentication keeps the original five-minute recovery for the same slot',async()=>{const f=await fixture();let sc;try{const a=await f.account('alpha');f.store.setEquipments([{equipmentId:51,equipmentName:'设备51'}]);const j=f.add('one',a);f.read(async()=>{throw expired();});sc=new Scheduler(f.store,f.worker,f.now);sc.plan=()=>[j];f.time(j.releaseAt);await sc.tick();await sc.idle();const record=f.store.data.jobs[j.id];assert.equal(record.recovery.state,'waiting');assert.equal(record.recovery.nextAt,f.now()+300000);assert.equal(f.stats().saves,0);f.read(async()=>null);f.time(record.recovery.nextAt);await sc.tick();await sc.idle();await sc.tick();await sc.idle();assert.equal(f.store.data.jobs[j.id].status,'success',f.store.data.jobs[j.id].message);assert.equal(f.stats().saves,1);}finally{await sc?.stop();await f.close();}});
 test('calendar authentication failures are distinguished from HTTP outages and malformed data',async()=>{
  for(const mode of ['401','redirect','html','503','schema','ok']){const response={status:()=>mode==='401'?401:mode==='503'?503:200,url:()=>mode==='redirect'?'https://healthlab.zs-hospital.sh.cn/cf/main/login':'https://healthlab.zs-hospital.sh.cn/cf/main/!calendars/calendar',ok:()=>!['401','503'].includes(mode),headers:()=>({'content-type':mode==='html'?'text/html':'application/json'}),text:async()=>'<input name="password">',json:async()=>{if(mode==='html')throw Error('not JSON');return mode==='schema'?{error:'unavailable'}:{components:[]};}},page={url:()=> 'https://healthlab.zs-hospital.sh.cn/cf/main/!equipments/equipment/index.51.reserv',locator:()=>({first:()=>({getAttribute:async()=> 'calendarid=77'})}),request:{get:async()=>response}};
   if(['401','redirect','html'].includes(mode))await assert.rejects(calendarComponents(page,0),e=>e.code==='AUTH_EXPIRED');else if(mode==='ok')assert.deepEqual(await calendarComponents(page,0),[]);else await assert.rejects(calendarComponents(page,0),e=>e.code!=='AUTH_EXPIRED');
