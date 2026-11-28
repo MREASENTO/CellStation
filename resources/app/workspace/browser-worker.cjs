@@ -5,6 +5,7 @@ const { automaticLogin } = require('./auto-login.cjs');
 const { openEquipment, warmSlot, preflightBooking, prepareBooking, commitBooking } = require('./reservation.cjs');
 const { rulesFor, catalogue, verifyTarget } = require('./equipment.cjs');
 const { captureFailure, safeError } = require('./support-files.cjs');
+const { ScheduledSessions, canRenewSession } = require('./scheduled-sessions.cjs');
 class BrowserWorker {
   constructor(store, root, options = {}) {
     this.store = store;
@@ -18,7 +19,7 @@ class BrowserWorker {
     this.closed = false;
     this.clock=options.clock||Date.now;this.login=options.login||automaticLogin;this.open=options.open||openEquipment;this.warm=options.warm||warmSlot;this.launch=options.launch;
     this.bookingApi = options.bookingApi||{ prepareBooking, preflightBooking, commitBooking };
-    this.openingContexts=0;this.scheduledSessions=new (require('./scheduled-sessions.cjs').ScheduledSessions)(this,options.idleMs);
+    this.openingContexts=0;this.scheduledSessions=new ScheduledSessions(this,options.idleMs);
     this.sessionTimer=setInterval(()=>this.scheduledSessions.prune().catch(()=>{}),30000);this.sessionTimer.unref?.();
   }
   async getBrowser() {
@@ -72,7 +73,7 @@ class BrowserWorker {
         if(result.alreadyExists)await this.releaseSession(job.accountId,job.id,true);
         else{session.preflight=result;await this.warm(session.page,job.date,job.start);job.onStep?.('slot_warmed','目标时间已提前预选，双击事件已准备；尚未打开表单或保存');}
         return result;
-      }catch(error){if((error.code!=='AUTH_EXPIRED'&&!this.scheduledSessions.isExpired(session))||error.code==='LOGIN_IDENTITY_MISMATCH'||budget.remaining<=0)throw error;session=await this.scheduledSessions.reconnect(job,session,budget);}}
+      }catch(error){if((!canRenewSession(error)&&!this.scheduledSessions.isExpired(session))||error.code==='LOGIN_IDENTITY_MISMATCH'||budget.remaining<=0)throw error;session=await this.scheduledSessions.reconnect(job,session,budget);}}
     }catch(error){await this.capture(job,'prepare',error,session?.page);await this.releaseSession(job.accountId,job.id);throw error;}
   }
   async commit(job, beforeSave) {
@@ -111,7 +112,7 @@ class BrowserWorker {
       }
       if (prepared.alreadyExists) {healthy=true;return { status: 'already_exists', reservationId: prepared.reservationId };}
       const result=await this.bookingApi.commitBooking(session.page, request, { ...this.identityOptions(job), beforeSave:async()=>{savePhase=true;await beforeSave?.();}, expectedUserId: session.preflight?.userId, rules: rulesFor(job.equipment), onStep: job.onStep });if(!['created','already_exists'].includes(result?.status))throw new Error('网站未返回可确认的预约结果');healthy=true;return result;
-      }catch(error){if(!session.poolLease||savePhase||(error.code!=='AUTH_EXPIRED'&&!this.scheduledSessions.isExpired(session))||error.code==='LOGIN_IDENTITY_MISMATCH'||budget.remaining<=0)throw error;session=await this.scheduledSessions.reconnect(job,session,budget);await this.locate(job,session);}}
+      }catch(error){if(!session.poolLease||savePhase||(!canRenewSession(error)&&!this.scheduledSessions.isExpired(session))||error.code==='LOGIN_IDENTITY_MISMATCH'||budget.remaining<=0)throw error;session=await this.scheduledSessions.reconnect(job,session,budget);await this.locate(job,session);}}
     } catch (error) { await this.capture(job, 'commit', error, session.page); throw error; }
     finally { await this.releaseSession(job.accountId, job.id,healthy); }
   }

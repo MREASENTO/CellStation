@@ -186,7 +186,7 @@ class ManagerStore {
   }
   setEquipment(equipment) {
     this.data.equipmentReplacements ||= {};
-    for (const job of Object.values(this.data.jobs)) if (['preparing','ready','retrying','saving'].includes(job.status)) this.data.equipmentReplacements[`${equipment.equipmentId}|${job.date}|${job.start}|${job.end}`] = job.id;
+    for (const job of Object.values(this.data.jobs)) if (['preparing','ready','retrying','prewarm_wait','saving'].includes(job.status)) this.data.equipmentReplacements[`${equipment.equipmentId}|${job.date}|${job.start}|${job.end}`] = job.id;
     this.data.config.equipment = require('./equipment.cjs').validateEquipment(equipment);
     this.data.config.equipments = require('./equipment.cjs').validateEquipmentList([equipment]);
     this.event('config', `预约仪器已切换：${equipment.equipmentName}；已开始的任务保留原仪器`);

@@ -47,7 +47,8 @@ class BatchRebooking {
    batch.currentJobId=job.id;item.state='processing';batch.message=`正在核对 ${batch.date} ${item.start}–${item.end} · ${item.equipmentName}`;this.store.persist();
    try{
     const result=await this.reviews.rebook(job.id,randomUUID(),{batchId:batch.id,verifyFirst:true,cancelled:stopped,sessionPool:pool});
-    Object.assign(item,{state:'done',outcome:result.status==='success'?'booked':result.status==='already_exists'?'exists':result.status==='needs_review'?'review':'failed',message:result.message});
+    const outcome={success:'booked',already_exists:'exists',needs_review:'review',not_open:'skipped'}[result.status]||'failed';
+    Object.assign(item,{state:'done',outcome,message:result.message});
    }catch(error){Object.assign(item,{state:'done',outcome:'failed',message:safeError(error)});}
    item.finishedAt=this.clock();batch.currentJobId=null;this.store.persist();
   }
