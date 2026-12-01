@@ -7,8 +7,11 @@ const identity = a => a.accountOwner || a.owner || a.username || a.accountLabel 
 const labels = { queued:'等待准备', preparing:'登录准备中', ready:'等待开放', prewarm_wait:'预热未完成', saving:'正在保存', success:'预约成功', already_exists:'已存在', failed:'执行失败', needs_review:'需核对', missed:'已错过', retrying:'等待重试', skipped:'已跳过', disabled:'未分配', planned:'计划中' };
 const reviewBusy = new Set();
 let batchStartPending=false;
+let watchedBatchId = null;
 const batchActive=()=>['running','cancelling'].includes(state?.rebookingBatch?.state);
+const batchLabels = {running:'处理中', cancelling:'正在停止', completed:'已完成', cancelled:'已停止', interrupted:'已中断'};
 const needsAction = j => ['needs_review','failed','missed'].includes(j.status);
+const shortMessage = text => String(text || '').replace(/\x1b\[[0-9;]*m/g, '').split('\n')[0];
 const jobLabel = j => ['checking','saving'].includes(j.manualRebooking?.state)?'手动重新预约中':j.status==='needs_review'&&j.review?.protocol>=2 ? j.review.manualRequired?'请自主复核':j.review.state==='rebooking'||j.review.stage==='rebook'?'首次复核后补约中':j.review.state==='checking'?(j.review.stage==='post_rebook'?'补约后即时复核中':j.review.stage==='delayed'?(j.review.protocol===3?'最终复核中':'再次复核中'):'首次复核中'):j.review.stage==='delayed'?(j.review.protocol===3?'等待最终复核':'等待再次复核'):'等待立即复核' : j.status==='needs_review' ? ({waiting:'待自动核对',checking:'正在核对',failed:'核对失败'}[j.review?.state]||'需核对') : ['waiting','running'].includes(j.recovery?.state) ? (j.recovery.state==='waiting'?'等待网站恢复':'恢复预约中') : labels[j.status]||j.status;
 const jobTone = j => ['checking','saving'].includes(j.manualRebooking?.state)||j.status==='needs_review'||['waiting','running'].includes(j.recovery?.state)?'review':['success','already_exists'].includes(j.status)?'good':['failed','missed'].includes(j.status)?'bad':'muted';
 function reviewActions(job) {
@@ -18,7 +21,7 @@ function reviewActions(job) {
     const action=button(text,async()=>{
       if(reviewBusy.has(job.id))return;reviewBusy.add(job.id);action.textContent=mode==='rebook'?'正在重新预约…':mode==='recheck'?'正在核对…':'正在登录…';
       try{if(mode==='rebook')await window.cellStationFlush();const result=await api('reviews/'+mode,{jobId:job.id,...(mode==='rebook'?{requestId:crypto.randomUUID()}:{})});toast(result.message,false,result.verified||result.ready||result.status==='not_open'?'':'review');}
-      finally{reviewBusy.delete(job.id);action.textContent=text;await refresh();if(view==='reports')loadSummary();}
+      finally{reviewBusy.delete(job.id);action.textContent=text;await refresh();}
     });
     const ended=Date.parse(`${job.date}T${job.start}:00+08:00`)<=(state?.serverTime||Date.now());
     action.disabled=batchActive()||reviewBusy.has(job.id)||['checking','rebooking'].includes(job.review?.state)||['checking','saving'].includes(job.manualRebooking?.state)||(mode==='rebook'&&ended&&job.status!=='needs_review');
@@ -27,8 +30,11 @@ function reviewActions(job) {
   return root;
 }
 const steps = { scheduled_session_new:"定时账号登录",scheduled_session_reused:"定时复用登录",scheduled_session_refresh:"定时登录状态恢复",scheduled_live_checked:"开放后实时核对", batch_session_new:"批量账号登录",batch_session_reused:"复用登录并确认身份",batch_session_refresh:"会话失效重新登录", manual_rebook_precheck:"重新预约前核对开始",manual_rebook_prechecked:"重新预约前核对完成", manual_rebook_start:"手动重新预约开始",manual_rebook_submit:"手动重新预约保存",manual_rebook_confirmed:"手动重新预约确认",manual_rebook_finished:"手动重新预约处理结束", review_rebook_start:'首次复核后开始补约',review_rebook_empty:'补约前两次空闲核验',review_rebook_submit:'额外补约保存一次',review_rebook_finished:'补约处理结束', server_release_wait:'等待服务器开放', slot_warmed:'时间已提前预选',final_availability_checked:'保存前新日历核对',save_response:'保存响应返回',receipt_warning:'回执生成提示', website_alert:'网站拒绝原因', open_form:'打开表单', form_opened:'表单已打开', prepare_start:'任务开始', browser_open:'后台浏览器就绪', login_page:'登录页加载', captcha_capture:'验证码截图', ocr_start:'OCR开始', ocr_complete:'OCR完成', captcha_refresh:'验证码刷新', login_submit:'提交登录', login_confirmed:'登录成功', equipment_open:'仪器日历加载', availability_checked:'目标周及冲突核对', ready:'准备就绪', prewarm_incomplete:'预热未完成', release_reached:'到达开放时刻', form_verified:'表单填写与核对', save_click:'调用保存按钮', save_request:'预约保存请求已发送', save_click_returned:'保存点击返回', record_verified:'网站记录核实成功', result_confirmed:'结果确认完成' };
-let state, preview, restoreToken, view = 'overview', controlPending = false, offset = 0;
-let previewRequest = 0, summaryRequest = 0;
+let state, restoreToken, view = 'overview', controlPending = false, offset = 0;
+let historyJobId = null;
+let stateRequest = 0, appliedStateRequest = 0;
+let dailyRequest = 0, dailyKey;
+const dailyDates = new Map();
 const dateFollow = new DateFollow(), siteDateFollow=new DateFollow(0), dateIds = ['plan-date','summary-date','exclusion-date','assignment-date','site-date'];
 const dateModel=id=>id==='site-date'?siteDateFollow:dateFollow;
 const dateButtons = new Map();
@@ -43,8 +49,7 @@ function syncDates(now = Date.now() + offset) {
     action.title = follow ? '按北京时间自动更新日期；可选择其他日期' : '当前为手动日期；点击恢复自动更新';
   }
   if (!state) return;
-  if (changed.includes('plan-date')) { preview = null; previewRequest++; renderPlan(); previewPlan(); }
-  if (changed.includes('summary-date')) loadSummary();
+  if (changed.includes(view==='overview'?'plan-date':'summary-date')) loadDaily();
   if (changed.includes('assignment-date')) loadAssignment(true).catch(e=>toast(e.message,true));
   if (changed.includes('site-date')&&view==='site'){renderSite();startSiteRead();}
 }
@@ -69,18 +74,27 @@ function autosave(key, action, delay = 450) {
   if (timers.has(key)) clearTimeout(timers.get(key).timer);
   const run = () => {
     timers.delete(key);
-    queue = queue.then(async () => { try { await action(); if (revisions.get(key) === revision) { dirty.delete(key); saveErrors.delete(key); } preview = null; } catch (e) { if (revisions.get(key) === revision) saveErrors.set(key,e.message); toast('未保存：' + e.message,true); } finally { savedState(); await refresh(); } });
+    queue = queue.then(async () => { try { await action(); if (revisions.get(key) === revision) { dirty.delete(key); saveErrors.delete(key); } } catch (e) { if (revisions.get(key) === revision) saveErrors.set(key,e.message); toast('未保存：' + e.message,true); } finally { savedState(); await refresh(); } });
   };
   timers.set(key,{ timer:setTimeout(run,delay),run });
 }
 window.cellStationFlush = async () => { for (const item of [...timers.values()]) { clearTimeout(item.timer); item.run(); } await queue; if (saveErrors.size) throw new Error('有修改未保存，请检查红色保存提示'); };
 function theme() { const selected = $('#setting-theme').value || state?.config.theme || 'system'; document.documentElement.dataset.theme = selected; }
 async function refresh() {
+  const request = ++stateRequest;
+  const query = historyJobId ? '?historyJobId=' + encodeURIComponent(historyJobId) : '';
   try {
-    const response = await fetch('/api/state'); if (!response.ok) throw new Error(); state = await response.json(); offset = state.serverTime - Date.now(); $('#connection-warning').hidden = true;
+    const response = await fetch('/api/state' + query);
+    if (!response.ok) throw new Error();
+    const snapshot = await response.json();
+    if (request < appliedStateRequest) return;
+    appliedStateRequest = request;
+    state = snapshot;
+    offset = state.serverTime - Date.now();
+    $('#connection-warning').hidden = true;
     syncDates(state.serverTime);
     render();
-  } catch { $('#connection-warning').hidden = false; }
+  } catch { if (request >= appliedStateRequest) $('#connection-warning').hidden = false; }
 }
 function button(text, action, cls = 'table-action') { const e = make('button',cls,text); e.type='button'; e.addEventListener('click',async()=>{ e.disabled=true; try { await action(); } catch(err) { toast(err.message,true); } finally { e.disabled=false; } }); return e; }
 function render() {
@@ -92,7 +106,6 @@ function render() {
   $('#equipment-name').textContent=state.config.equipments?.filter(e=>e.enabled).map(e=>e.equipmentName).join(' → ')||state.config.equipment.equipmentName;
   $('#equipment-detail').textContent=`启用 ${state.config.equipments?.filter(e=>e.enabled).length||0} 个设备 · 按列表顺序依次预约 · 备注：cell`;
   $('#equipment-current').textContent='当前：'+state.config.equipment.equipmentName;
-  const ss=state.scheduledSessions;$('#scheduled-session-status').textContent=ss?`本次定时预约 · 登录 ${ss.loginAttempts} 次 · 复用 ${ss.reused} 次 · 重登 ${ss.reconnects} 次 · 各时段实时核对`:'';
   const active = state.jobs.find(j=>j.status==='saving') || state.jobs.find(j=>j.status==='preparing') || state.jobs.find(j=>j.status==='ready') || state.jobs.find(j=>j.status==='retrying') || state.jobs.find(j=>j.status==='prewarm_wait');
   const activeCaption = active?.status==='prewarm_wait' ? '预热未完成 · 等待开放' : labels[active?.status];
   const selectedCount=state.config.windows.filter(w=>w.enabled).length;
@@ -102,7 +115,11 @@ function render() {
   const control=$('#control-button'); control.textContent=(state.pendingStart||controlPending)?'取消启动':state.config.enabled?'暂停调度':'启动调度'; control.disabled=false;
   const network=state.operations?.network;
   const notices=[];if(network==='offline')notices.push('网络已断开，可能影响预约。请检查连接。');if(state.config.enabled&&!selectedCount)notices.push('尚未勾选预约窗口；请前往“时段与随机分配”选择。');if(selectedCount>enabled.length)notices.push('所选窗口多于启用账号，未分配的窗口不会执行；请调整窗口或启用更多账号。');$('#runtime-warning').hidden=!notices.length;$('#runtime-warning').textContent=notices.join(' ');
-  window.cellStationRenderV100?.(state); renderSettings(); renderPersonal(); renderSite(); renderAccounts(); renderTeam(); renderWindows(); renderAssignment(); if(view==='windows')loadAssignment().catch(e=>toast(e.message,true)); renderPlan(); renderHistory(); renderHealth(); renderExclusions(); renderActivity(); updateClock();
+  window.cellStationRenderV100?.(state); renderSettings(); renderPersonal(); renderSite(); renderAccounts(); renderTeam(); renderWindows(); renderAssignment(); if(view==='windows')loadAssignment().catch(e=>toast(e.message,true));
+  renderBatchRebooking();
+  if (view==='history') { renderBatchResults(); renderHistory(); renderActivity(); }
+  loadDaily();
+  renderHealth(); renderExclusions(); updateClock();
   $('#desktop-settings-hint').hidden=state.desktop;
   $('.local-badge').textContent=state.desktop?'桌面版':'本机服务';
 }
@@ -236,47 +253,97 @@ function renderTeam(){const members=state.config.teamMembers||[],key=JSON.string
 function editTeam(member){const f=$('#team-form');f.reset();f.elements.id.value=member?.id||'';f.elements.name.value=member?.name||'';f.elements.profileId.value=member?.profileId||'';$('#team-title').textContent=member?.id?'编辑团队人员':'添加团队人员';$('#team-dialog').showModal();}
 $('#add-team').addEventListener('click',()=>editTeam());for(const id of ['close-team','cancel-team'])$('#'+id).addEventListener('click',()=>$('#team-dialog').close());
 $('#team-form').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;try{await api('team',{...(f.elements.id.value?{id:f.elements.id.value}:{}),name:f.elements.name.value,profileId:f.elements.profileId.value});$('#team-dialog').close();await refresh();toast('团队人员已保存');}catch(error){toast(error.message,true);}});
-function planJobs() { return preview?.date===$('#plan-date').value?preview.jobs:state.plan.filter(j=>j.date===$('#plan-date').value); }
-const planOpen = new Map();
-let planSignature;
-function renderPlan() {
-  renderBatchRebooking();
-  const jobs=planJobs(),root=$('#plan-list');
-  const signature=JSON.stringify([jobs,state.jobs,$('#plan-date').value,state.config.enabled,batchActive()]);
-  if(signature===planSignature)return;planSignature=signature;
+function renderPlan(report) {
+  const root = $('#plan-list');
   root.replaceChildren();
-  $('#plan-release-date').textContent=jobs.length?day(jobs[0].releaseAt)+' 开放':'选择日期后预览';
-  for(const [index,w] of state.windows.entries()) {
-    const key=$('#plan-date').value+'|'+w.id,list=jobs.filter(j=>j.windowId===w.id),group=make('details','plan-group'),head=make('summary','plan-group-head');
-    group.dataset.windowId=w.id;group.open=planOpen.get(key)??false;
-    const statusFor=j=>{const record=state.jobs.find(r=>r.id===j.id);return record?.status||(j.skipped?'skipped':j.available?(state.config.enabled?'planned':'queued'):'disabled');};
-    const info=j=>({...j,...state.jobs.find(r=>r.id===j.id),status:statusFor(j)});
-    const good=list.filter(j=>jobTone(info(j))==='good').length,bad=list.filter(j=>jobTone(info(j))==='bad').length,review=list.filter(j=>info(j).status==='needs_review').length,recovering=list.filter(j=>['waiting','running'].includes(info(j).recovery?.state)).length;
-    const result=make('span','plan-result');result.append(make('span','good',`成功 ${good} / ${list.filter(j=>j.available).length}`),make('span',bad?'bad':'muted',`失败 ${bad}`));if(review)result.append(make('span','review','需核对 '+review));if(recovering)result.append(make('span','review','待恢复 '+recovering));
-    head.append(make('span','window-number',String(index+1).padStart(2,'0')),make('strong','',[...new Set(list.map(j=>j.windowLabel))].join(' / ')||w.start+' — '+w.end),make('small','',list[0]?identity(list[0]):'未分配账号'),result);group.append(head);
-    group.addEventListener('toggle',()=>planOpen.set(key,group.open));
-    const slots=make('div','plan-slots');
-    for(const j of list) { const record=info(j),status=record.status,tone=jobTone(record),good=tone==='good',bad=tone==='bad',review=tone==='review',r=make('div','slot-row');
-      const indicator=make('span','result-indicator '+tone,good?'✓':bad?'✕':review?'?':'·');indicator.setAttribute('aria-label',good?'预约成功':bad?'预约未成功':review?'预约结果待处理':'尚未执行');
-      const statusText=make('span','slot-status '+tone,status==='disabled'&&!j.selected?'未勾选':jobLabel(record));
-      if(status==='prewarm_wait')statusText.title=record.message;
-      r.append(indicator,make('span','',j.start+' – '+j.end),make('span','slot-device',j.equipment?.equipmentName||'设备'),make('span','release','开放于 '+fmt(j.releaseAt).slice(0,5)),statusText);slots.append(r);if(needsAction(record)){const actions=make('div','slot-review-actions');actions.append(reviewActions(record));slots.append(actions);} }
-    group.append(slots);root.append(group);
+  $('#plan-release-date').textContent = report.releaseDate + ' 开放';
+  const recorded = new Set(report.recordedJobIds);
+  const slots = report.rows.filter(j => (j.selected && j.equipmentEnabled !== false) || recorded.has(j.id));
+  for (const window of state.windows) {
+    const list = slots.filter(j => j.windowId === window.id);
+    if (!list.length) continue;
+    const count = test => list.filter(test).length;
+    const total = count(j => !['disabled', 'skipped'].includes(j.status));
+    const confirmed = count(j => jobTone(j)==='good');
+    const counts = [
+      ['失败', count(j => jobTone(j)==='bad'), 'bad'],
+      ['需核对', count(j => j.status==='needs_review'), 'review'],
+      ['待恢复', count(j => ['waiting', 'running'].includes(j.recovery?.state)), 'review'],
+      ['等待开放', count(j => j.status==='prewarm_wait'), 'muted'],
+      ['跳过', count(j => j.status==='skipped'), 'muted'],
+    ];
+    const result = make('span', 'plan-result');
+    if (total) result.append(make('span', confirmed?'good':'muted', `已确认 ${confirmed}/${total}`));
+    for (const [label, number, tone] of counts) {
+      if (number) result.append(make('span', tone, label + ' ' + number));
+    }
+    const times = [...new Set(list.map(j => j.windowLabel).filter(Boolean))];
+    const owners = [...new Set(list.map(identity))];
+    const group = make('div', 'plan-group');
+    group.append(make('strong', '', times.join(' / ') || window.start+'–'+window.end), make('small', 'muted', owners.join('、')), result);
+    root.append(group);
   }
+  if (!root.childElementCount) root.append(make('p', 'plan-empty muted', '所选日期暂无预约计划。'));
+}
+
+function renderBatchRebooking() {
+  const batch = state.rebookingBatch;
+  const count = state.rebookingCounts?.[$('#plan-date').value] || 0;
+  const active = batchActive();
+  const start = $('#batch-rebook'), stop = $('#batch-stop'), live = $('#batch-live');
+  start.textContent = active?'批量处理中':batchStartPending?'正在启动…':`批量重新预约${count?'（'+count+'）':''}`;
+  start.disabled = batchStartPending || active || state.pendingStart || !count;
+  start.title = count ? '逐条核对所选日期的失败及需核对记录，确认空闲后补约' : '所选日期暂无失败或需核对记录';
+  stop.hidden = live.hidden = !active;
+  stop.disabled = batch?.state==='cancelling';
+  if (!active) {
+    if (watchedBatchId && batch?.id===watchedBatchId) toast(`批量重新预约${batchLabels[batch.state]}，结果见执行记录。`);
+    watchedBatchId = null;
+    return;
+  }
+  watchedBatchId = batch.id;
+  const current = batch.items?.find(item => item.jobId===batch.currentJobId);
+  const detail = batch.state==='cancelling' ? '正在停止' : current
+    ? `正在处理 ${current.start}–${current.end} · ${current.equipmentName}`
+    : batch.processed===batch.total ? '正在收尾' : '等待下一条';
+  const status = $('#batch-status');
+  const caption = `${batch.date} · 已处理 ${batch.processed}/${batch.total} · ${detail}`;
+  if (status.textContent!==caption) status.textContent = caption;
+  const progress = $('#batch-progress');
+  progress.max = Math.max(1, batch.total);
+  progress.value = batch.processed;
 }
 
 let batchResultSignature;
-function renderBatchRebooking(){
-  const b=state.rebookingBatch,date=$('#plan-date').value,count=state.rebookingCounts?.[date]||0,active=batchActive();
-  $('#batch-rebook').textContent=active?'批量处理中':`批量重新预约${count?'（'+count+'）':''}`;
-  $('#batch-rebook').disabled=batchStartPending||active||state.pendingStart||!count;
-  $('#batch-stop').hidden=!active;$('#batch-stop').disabled=b?.state==='cancelling';
-  $('#batch-status').textContent=b?`${b.date} · ${{running:'处理中',cancelling:'正在停止',completed:'已完成',cancelled:'已停止',interrupted:'已中断'}[b.state]||b.state} · 已处理 ${b.processed}/${b.total} · 补约成功 ${b.booked} · 已约跳过 ${b.existing} · 需核对 ${b.review} · 失败 ${b.failed} · 跳过 ${b.skipped}${b.remaining?' · 未处理 '+b.remaining:''}${b.sessionStats?' · 登录 '+b.sessionStats.loginAttempts+' 次 · 复用 '+b.sessionStats.reused+' 次 · 重登 '+b.sessionStats.reconnects+' 次':''}。${b.message}`:`所选日期共有 ${count} 条失败或需核对记录。逐条先核对，确认未预约且空闲后提交。`;
-  const progress=$('#batch-progress');progress.hidden=!b;progress.max=Math.max(1,b?.total||1);progress.value=b?.processed||0;
-  $('#batch-results').hidden=!b;
-  const signature=JSON.stringify(b);if(signature===batchResultSignature)return;batchResultSignature=signature;
-  const rows=$('#batch-rows');rows.replaceChildren();
-  for(const item of b?.items||[]){const tr=make('tr'),label={booked:'补约成功',exists:'已有预约，跳过',review:'需人工核对',failed:'处理失败',skipped:'已跳过'}[item.outcome]||{queued:'等待处理',processing:'正在核对及处理',unprocessed:'未处理'}[item.state]||item.state;tr.append(make('td','',item.start+'–'+item.end),make('td','',item.equipmentName),make('td',item.outcome==='booked'||item.outcome==='exists'?'good':'review',label),make('td','',item.message||'等待逐条核对'));rows.append(tr);}
+function renderBatchResults() {
+  const batch = state.rebookingBatch, panel = $('#batch-results');
+  panel.hidden = !batch || Boolean(historyJobId);
+  if (panel.hidden) return;
+  const signature = JSON.stringify(batch);
+  if (signature===batchResultSignature) return;
+  batchResultSignature = signature;
+  $('#batch-result-heading').textContent = `${batch.date} · ${batchLabels[batch.state]} · ${batch.processed}/${batch.total} 条`;
+  const counts = [`补约成功 ${batch.booked}`, `已有预约 ${batch.existing}`, `需核对 ${batch.review}`, `失败 ${batch.failed}`, `跳过 ${batch.skipped}`];
+  if (batch.remaining) counts.push((batchActive()?'剩余 ':'未处理 ') + batch.remaining);
+  $('#batch-breakdown').textContent = counts.join(' · ');
+  const stats = $('#batch-session-stats');
+  const sessions = batch.sessionStats;
+  stats.hidden = !sessions;
+  if (sessions) stats.textContent = `登录 ${sessions.loginAttempts} 次 · 复用 ${sessions.reused} 次 · 重登 ${sessions.reconnects} 次`;
+  const message = $('#batch-message');
+  message.hidden = !batch.message || batch.state==='completed';
+  message.textContent = batch.message || '';
+  const rows = $('#batch-rows');
+  rows.replaceChildren();
+  const outcomes = {booked:'补约成功', exists:'已有预约，跳过', review:'需人工核对', failed:'处理失败', skipped:'已跳过'};
+  const states = {queued:'等待处理', processing:'正在处理', done:'已处理'};
+  for (const item of batch.items || []) {
+    const label = outcomes[item.outcome] || ((batchActive() || item.state==='done') && states[item.state]) || '未处理';
+    const tone = ['booked','exists'].includes(item.outcome)?'good':item.outcome==='failed'?'bad':item.outcome==='review'?'review':'muted';
+    const row = make('tr');
+    row.append(make('td', '', item.start+'–'+item.end), make('td', '', item.equipmentName), make('td', tone, label), make('td', '', item.message || '—'));
+    rows.append(row);
+  }
 }
 async function stopBatch(){try{await api('reviews/batch/cancel',{batchId:state.rebookingBatch.id});}finally{await refresh();}}
 
@@ -344,7 +411,7 @@ function renderAssignment(force=false){
 async function changeAssignment(route,data){
   if(!assignmentState||assignmentState.date!==data.date)throw new Error('目标日期已变化，请重新选择');
   ++assignmentRequest;
-  try{const result=await api('assignments/'+route,{...data,revision:assignmentState.revision});assignmentState=result;assignmentLoadKey=null;preview=null;toast(result.message);return result;}
+  try{const result=await api('assignments/'+route,{...data,revision:assignmentState.revision});assignmentState=result;assignmentLoadKey=null;toast(result.message);return result;}
   catch(e){await loadAssignment(true).catch(()=>{});throw e;}
 }
 $('#assignment-date').addEventListener('change',async()=>{try{await window.cellStationFlush();await loadAssignment(true);}catch(e){toast(e.message,true);}});
@@ -356,11 +423,23 @@ for(const [id,route] of [['rerandomize-accounts','randomize'],['reset-date-windo
 
 let historySignature;
 function renderHistory() {
-  const signature=JSON.stringify(state.jobs);if(signature===historySignature)return;historySignature=signature;
-  const root=$('#history-table');const expanded = new Set([...root.querySelectorAll('details[open]')].map(e=>e.dataset.id));root.replaceChildren();$('#history-empty').hidden=state.jobs.length>0;$('#history-count').textContent=state.jobs.length+' 条记录';
-  for(const j of state.jobs) {
+  const selection = state.historySelection?.id===historyJobId ? state.historySelection : null;
+  const job = historyJobId && (selection ? selection.job : state.jobs.find(j => j.id===historyJobId));
+  const jobs = historyJobId ? (job ? [job] : []) : state.jobs;
+  const loading = historyJobId && !job && !selection;
+  const signature = JSON.stringify([historyJobId, loading, jobs, batchActive(), [...reviewBusy]]);
+  if (signature===historySignature) return;
+  historySignature = signature;
+  const root = $('#history-table');
+  const expanded = new Set([...root.querySelectorAll('.timeline[open]')].map(e => e.dataset.id));
+  root.replaceChildren();
+  $('#history-all').hidden = !historyJobId;
+  $('#history-empty').hidden = jobs.length>0;
+  $('#history-empty-title').textContent = loading?'正在读取执行记录…':historyJobId?'找不到这条执行记录':'还没有执行记录';
+  $('#history-count').textContent = historyJobId?'单条明细':jobs.length+' 条记录';
+  for(const j of jobs) {
     const row=make('tr'),time=make('td');time.append(make('strong','',j.date+' '+j.start+'–'+j.end),make('span','small',j.equipment?.equipmentName||'历史仪器'));
-    const detail=make('td','',String(j.message||'').replace(/\x1b\[[0-9;]*m/g,'').split('\n')[0]);detail.title=j.message||'';
+    const detail=make('td','',shortMessage(j.message));detail.title=j.message||'';
     if(j.review?.message&&j.review.message!==j.message)detail.append(make('span','small '+(j.review.state==='verified'?'good':'review'),j.review.message));
     if(j.recheckedAt)detail.append(make('strong','confirmation','复核读回确认 '+fmt(j.recheckedAt,true)));
     if(j.review?.state==='waiting')detail.append(make('span','small review',j.review.protocol>=2?(j.review.stage==='immediate'?'首次复核将在账号空闲后立即执行':j.review.stage==='rebook'?'将立即处理首次补约':'最终复核时间 '+fmt(j.review.nextAt,true)):'自动核对时间 '+fmt(j.review.nextAt,true)));
@@ -406,8 +485,25 @@ function renderHealth() {
   $('#run-healthcheck').disabled=Boolean(check?.running||state.config.enabled);$('#cancel-start').hidden=!(state.pendingStart||controlPending);
   const root=$('#health-items');root.replaceChildren(); for(const item of check?.items||[]) { const e=make('div','health-item '+item.status);e.append(make('b','',item.title),make('span','',item.status==='pass'?'通过':item.status==='fail'?'失败':item.status==='warn'?'提示':'检查中'),make('p','',item.detail));if(item.diagnosticId)e.append(button('查看诊断截图',()=>showFailure({date:'自检',accountLabel:item.title,diagnosticId:item.diagnosticId})));root.append(e); }
 }
-function renderActivity() {const root=$('#activity-list');root.replaceChildren();for(const e of state.events.slice(0,5)){const row=make('div','activity-item');row.append(make('p','',e.message),make('time','',fmt(Date.parse(e.at),true)));root.append(row);} }
-function renderExclusions(){const root=$('#exclusion-list');root.replaceChildren();for(const [i,e] of state.config.exclusions.entries()){const row=make('div','exclusion-entry');row.append(make('b','',e.date+' · '+(e.windowIds.length===5?'整天':e.windowIds.map(id=>state.windows.find(w=>w.id===id)?.start).join('、'))),make('span','',e.reason),button('移除',async()=>{await api('exclusions',{entries:state.config.exclusions.filter((_,n)=>n!==i)},'PUT');preview=null;await refresh();}));root.append(row);} }
+let activitySignature;
+function renderActivity() {
+  const events = state.events.slice(0,5), sessions = state.scheduledSessions;
+  $('#history-activity').hidden = Boolean(historyJobId) || (!events.length && !sessions);
+  const signature = JSON.stringify([events, sessions]);
+  if (signature===activitySignature) return;
+  activitySignature = signature;
+  const stats = $('#scheduled-session-status');
+  stats.hidden = !sessions;
+  if (sessions) stats.textContent = `本次定时预约 · 登录 ${sessions.loginAttempts} 次 · 复用 ${sessions.reused} 次 · 重登 ${sessions.reconnects} 次`;
+  const root = $('#activity-list');
+  root.replaceChildren();
+  for (const event of events) {
+    const row = make('div','activity-item');
+    row.append(make('p','',event.message), make('time','',fmt(Date.parse(event.at),true)));
+    root.append(row);
+  }
+}
+function renderExclusions(){const root=$('#exclusion-list');root.replaceChildren();for(const [i,e] of state.config.exclusions.entries()){const row=make('div','exclusion-entry');row.append(make('b','',e.date+' · '+(e.windowIds.length===5?'整天':e.windowIds.map(id=>state.windows.find(w=>w.id===id)?.start).join('、'))),make('span','',e.reason),button('移除',async()=>{await api('exclusions',{entries:state.config.exclusions.filter((_,n)=>n!==i)},'PUT');await refresh();}));root.append(row);} }
 function updateClock(){if(!state)return;const now=Date.now()+offset;syncDates(now);updateSiteClock(now);renderAutomaticState(now);$('#clock').textContent=fmt(now);const next=state.plan.find(j=>j.available&&j.releaseAt>now&&!['success','already_exists'].includes(state.jobs.find(r=>r.id===j.id)?.status));$('#stat-next').textContent=next?fmt(next.releaseAt).slice(0,5):'—';$('#stat-next-sub').textContent=next?day(next.releaseAt)+' · '+identity(next):'启用账号后生成计划';$('#next-countdown').textContent=next?'距开放 '+Math.floor((next.releaseAt-now)/60000)+' 分钟':'';}
 function editAccount(a){const f=$('#account-form');f.reset();f.elements.id.value=a?.id||'';f.elements.username.value=a?.username||'';f.elements.username.readOnly=Boolean(a);f.elements.owner.value=a?.owner||'';f.elements.enabled.checked=a?a.enabled:state.accounts.filter(x=>x.enabled).length<5;f.elements.password.required=!a;f.elements.password.placeholder=a?'留空保留密码；输入后移开自动保存':'输入密码以添加账号';$('#account-dialog-title').textContent=a?'编辑账号 · 自动保存':'添加账号';$('#save-account-button').hidden=Boolean(a);$('#password-note').textContent=a?'使用人、密码及启用状态在修改后自动保存，无需确认。':'填写登录账号与密码后点击添加。最多同时启用5个账号。';$('#account-dialog').showModal();}
 function editField(name){const f=$('#account-form');if(!f.elements.id.value)return;const input={id:f.elements.id.value,username:f.elements.username.value};input[name]=name==='enabled'?f.elements.enabled.checked:f.elements[name].value;if(name==='password'&&!input.password)return;autosave('account-'+name,async()=>{await api('accounts',input);if(name==='password')f.elements.password.value='';},name==='password'?0:450);}
@@ -416,15 +512,70 @@ $('#account-form').elements.enabled.addEventListener('change',()=>editField('ena
 $('#account-form').elements.password.addEventListener('change',()=>editField('password'));
 for(const id of ['close-dialog','cancel-dialog'])$('#'+id).addEventListener('click',async()=>{try{await window.cellStationFlush();$('#account-dialog').close();}catch(e){toast(e.message,true);}});
 $('#account-dialog').addEventListener('cancel',e=>{e.preventDefault();$('#close-dialog').click();});
-$('#account-form').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;try{const data={username:f.elements.username.value,owner:f.elements.owner.value,password:f.elements.password.value,enabled:f.elements.enabled.checked};await api('accounts',data);f.elements.password.value='';$('#account-dialog').close();preview=null;await refresh();toast('账号已添加');}catch(e){toast(e.message,true);}});
+$('#account-form').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;try{const data={username:f.elements.username.value,owner:f.elements.owner.value,password:f.elements.password.value,enabled:f.elements.enabled.checked};await api('accounts',data);f.elements.password.value='';$('#account-dialog').close();await refresh();toast('账号已添加');}catch(e){toast(e.message,true);}});
 $('#add-account').addEventListener('click',()=>editAccount());$('#empty-add-account').addEventListener('click',()=>editAccount());
-for(const node of document.querySelectorAll('.nav'))node.addEventListener('click',()=>{view=node.dataset.view;document.querySelectorAll('.nav').forEach(n=>n.classList.toggle('active',n===node));document.querySelectorAll('.view').forEach(n=>n.classList.toggle('active',n.id==='view-'+view));const text=node.textContent.replace(/[◈◎▦⊘≡✓▤⚙0-9]/g,'').trim();$('#page-title').textContent=text;$('#breadcrumb').textContent=text;$('#page-description').textContent=view==='settings'?'修改后自动保存；运行过程中也可编辑，后续任务使用新配置。':view==='windows'?'勾选预约窗口后，每日从启用账号中随机分配，无需固定绑定账号。':'本机后台运行，每次半小时，按时预约。';if(view==='reports')loadSummary();if(view==='site')startSiteRead();if(view==='windows')loadAssignment().catch(e=>toast(e.message,true));});
+function showView(name, jobId = null) {
+  view = name;
+  historyJobId = jobId;
+  const node = document.querySelector(`.nav[data-view="${name}"]`);
+  document.querySelectorAll('.nav').forEach(n => n.classList.toggle('active', n===node));
+  document.querySelectorAll('.view').forEach(n => n.classList.toggle('active', n.id==='view-'+view));
+  const title = node.textContent.replace(/[◈◉◎▦⊘≡✓▤⚙0-9]/g,'').trim();
+  $('#page-title').textContent = $('#breadcrumb').textContent = title;
+  const descriptions = {
+    overview:'查看下一次开放时间和所选日期的预约计划。',
+    history:'逐条查看预约结果、核对和补约记录。',
+    reports:'按日期查看各设备结果和各账号的预约时长。',
+    settings:'修改后自动保存，后续任务使用新配置。',
+    windows:'每日从启用账号中随机分配，可手动调整。',
+  };
+  $('#page-description').textContent = descriptions[view] || '';
+  if (view==='history' && state) {
+    renderHistory(); renderBatchResults(); renderActivity();
+    if (jobId) refresh();
+  }
+  if (view==='site') startSiteRead();
+  if (view==='windows') loadAssignment().catch(e=>toast(e.message,true));
+  loadDaily(true);
+}
+for (const node of document.querySelectorAll('.nav')) node.addEventListener('click', () => showView(node.dataset.view));
+$('#history-all').addEventListener('click', () => {
+  showView('history');
+  $('#history-title').focus();
+});
 async function control(enabled){await window.cellStationFlush();if(enabled){controlPending=true;render();}try{await api('control',{enabled});toast(enabled?'调度已启动；实际任务准备时连接网站并登录':'调度已暂停');}finally{controlPending=false;await refresh();}}
 $('#control-button').addEventListener('click',()=> (batchActive()?stopBatch():control(!(state.config.enabled||state.pendingStart||controlPending||state.jobs.some(j=>['checking','saving'].includes(j.manualRebooking?.state))))).catch(e=>toast(e.message,true)));
 $('#cancel-start').addEventListener('click',()=>control(false).catch(e=>toast(e.message,true)));
-async function previewPlan(){const date=$('#plan-date').value,request=++previewRequest;try{const result=await api('simulate',{date});if(request!==previewRequest||date!==$('#plan-date').value)return;preview=result;renderPlan();}catch(e){if(request===previewRequest)toast(e.message,true);}}
-$('#simulate-button').addEventListener('click',previewPlan);$('#plan-date').addEventListener('change',previewPlan);
-$('#batch-rebook').addEventListener('click',async()=>{if(batchStartPending||batchActive())return;const date=$('#plan-date').value;batchStartPending=true;renderBatchRebooking();try{await window.cellStationFlush();const result=await api('reviews/batch/start',{date,requestId:crypto.randomUUID()});toast(`已开始处理 ${result.batch.date} 的 ${result.batch.total} 条记录`);}catch(e){toast(e.message,true);}finally{batchStartPending=false;await refresh();}});
+$('#simulate-button').addEventListener('click', () => {
+  const date = $('#plan-date').value;
+  if (!date) return;
+  $('#summary-date').value = date;
+  dateFollow.edit('summary-date', date, Date.now()+offset);
+  syncDates();
+  showView('reports');
+  $('#summary-date').focus();
+});
+$('#plan-date').addEventListener('change', () => {
+  if (!state) return;
+  renderBatchRebooking();
+  loadDaily();
+});
+$('#batch-rebook').addEventListener('click', async () => {
+  if (batchStartPending || batchActive()) return;
+  const date = $('#plan-date').value;
+  batchStartPending = true;
+  renderBatchRebooking();
+  try {
+    await window.cellStationFlush();
+    const {batch} = await api('reviews/batch/start', {date, requestId:crypto.randomUUID()});
+    watchedBatchId = batch.id;
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    batchStartPending = false;
+    await refresh();
+  }
+});
 $('#batch-stop').addEventListener('click',()=>stopBatch().catch(e=>toast(e.message,true)));
 for(const [id,key] of [['setting-autostart','autoStart'],['setting-start-booking','startBookingOnLaunch'],['setting-resume','resumeSchedule'],['setting-notifications','failureNotifications']])$('#'+id).addEventListener('change',()=>{const value=$('#'+id).checked;autosave('desktop-'+key,()=>api('desktop/settings',{[key]:value},'PUT'),0);});
 $('#repair-startup').addEventListener('click',()=>autosave('desktop-autoStart',()=>api('desktop/settings',{autoStart:true},'PUT'),0));
@@ -443,14 +594,91 @@ function saveRetention(){
 $('#setting-retention-enabled').addEventListener('change',saveRetention);
 for(const id of ['setting-compress-days','setting-delete-days'])$('#'+id).addEventListener('input',saveRetention);
 $('#equipment-search').addEventListener('click',async()=>{const button=$('#equipment-search');button.disabled=true;$('#equipment-results').textContent='正在后台登录并检索…';try{const result=await api('equipment/search',{name:$('#equipment-query').value});const root=$('#equipment-results');root.replaceChildren();if(!result.candidates.length)root.textContent='未找到仪器，请检查完整名称。';for(const c of result.candidates)root.append(windowButton(c));}catch(e){$('#equipment-results').textContent=e.message;toast(e.message,true);}finally{button.disabled=false;}});
-function windowButton(c){return button(c.equipmentName+' · 编号'+c.equipmentId+' · 添加',async()=>{await api('equipments',{equipments:[...state.config.equipments,c]},'PUT');$('#equipment-results').textContent='设备已添加，可在列表中调整预约顺序。';preview=null;await refresh();},'button subtle device-result');}
+function windowButton(c){return button(c.equipmentName+' · 编号'+c.equipmentId+' · 添加',async()=>{await api('equipments',{equipments:[...state.config.equipments,c]},'PUT');$('#equipment-results').textContent='设备已添加，可在列表中调整预约顺序。';await refresh();},'button subtle device-result');}
 $('#run-healthcheck').addEventListener('click',async()=>{try{await api('healthcheck',{accounts:true});await refresh();}catch(e){toast(e.message,true);}});
 $('#test-notification').addEventListener('click',async()=>{try{toast((await api('desktop/test-notification',{})).message);}catch(e){toast(e.message,true);}});
 $('#quit-desktop').addEventListener('click',async()=>{try{await window.cellStationFlush();await api('desktop/quit',{});}catch(e){toast(e.message,true);}});
-$('#exclusion-form').addEventListener('submit',async e=>{e.preventDefault();const w=$('#exclusion-window').value;try{await api('exclusions',{entries:[...state.config.exclusions,{date:$('#exclusion-date').value,windowIds:w==='all'?state.windows.map(w=>w.id):[w],reason:$('#exclusion-reason').value||'临时跳过'}]},'PUT');preview=null;await refresh();toast('跳过规则已保存');}catch(e){toast(e.message,true);}});
-async function loadSummary(){if(!state)return;const date=$('#summary-date').value,request=++summaryRequest;try{const r=await api('summary',{date});if(request!==summaryRequest||date!==$('#summary-date').value)return;const stats=$('#summary-stats');stats.textContent=`成功 ${r.success} · 已存在 ${r.alreadyExists} · 失败 ${r.failed} · 待核对 ${r.uncertain} · 待网站恢复 ${r.recovering||0} · 待执行 ${r.pending} · 跳过 ${r.skipped}`;const a=$('#summary-accounts'),rows=$('#summary-rows');a.replaceChildren();rows.replaceChildren();for(const x of r.byAccount){const tr=make('tr');tr.append(make('td','',identity(x)),make('td','',x.plannedMinutes/60),make('td','',x.confirmedHours));a.append(tr);}for(const x of [...r.rows].sort((a,b)=>b.start.localeCompare(a.start)||(a.equipmentOrder||0)-(b.equipmentOrder||0))){const tr=make('tr'),detail=make('td','',x.message);if(x.review?.message)detail.append(make('span','small '+jobTone(x),x.review.message));if(needsAction(x))detail.append(reviewActions(x));tr.append(make('td','',x.start+'–'+x.end),make('td','',x.equipment?.equipmentName||'历史设备'),make('td','',identity(x)),make('td','status-'+x.status+' '+jobTone(x),jobLabel(x)),detail);rows.append(tr);}}catch(e){if(request===summaryRequest)toast(e.message,true);}}
+$('#exclusion-form').addEventListener('submit',async e=>{e.preventDefault();const w=$('#exclusion-window').value;try{await api('exclusions',{entries:[...state.config.exclusions,{date:$('#exclusion-date').value,windowIds:w==='all'?state.windows.map(w=>w.id):[w],reason:$('#exclusion-reason').value||'临时跳过'}]},'PUT');await refresh();toast('跳过规则已保存');}catch(e){toast(e.message,true);}});
+function renderSummary(report) {
+  $('#summary-stats').textContent = [
+    `成功 ${report.success}`, `已存在 ${report.alreadyExists}`, `失败 ${report.failed}`,
+    `已错过 ${report.missed || 0}`, `待核对 ${report.uncertain}`, `待网站恢复 ${report.recovering || 0}`,
+    `待执行 ${report.pending}`, `跳过 ${report.skipped}`,
+  ].join(' · ');
+  const accounts = $('#summary-accounts'), rows = $('#summary-rows');
+  accounts.replaceChildren();
+  rows.replaceChildren();
+  for (const account of report.byAccount) {
+    const row = make('tr');
+    row.append(make('td', '', identity(account)), make('td', '', account.plannedMinutes/60), make('td', '', account.confirmedHours));
+    accounts.append(row);
+  }
+  if (!report.byAccount.length) {
+    const row = make('tr'), empty = make('td','muted','所选日期暂无账号分配。');
+    empty.colSpan = 3;
+    row.append(empty);
+    accounts.append(row);
+  }
+  const recorded = new Set(report.recordedJobIds);
+  const sorted = [...report.rows].sort((a,b) => b.start.localeCompare(a.start) || (a.equipmentOrder||0)-(b.equipmentOrder||0));
+  for (const job of sorted) {
+    const row = make('tr'), detail = make('td');
+    const message = shortMessage(job.review?.message || job.message);
+    if (message) detail.append(make('span','summary-note',message));
+    if (recorded.has(job.id)) detail.append(button('查看执行记录', () => {
+      showView('history', job.id);
+      $('#history-title').focus();
+    }));
+    if (!detail.childElementCount) detail.textContent = '—';
+    row.append(make('td', '', job.start+'–'+job.end), make('td', '', job.equipment?.equipmentName||'历史设备'),
+      make('td', '', identity(job)), make('td','status-'+job.status+' '+jobTone(job),jobLabel(job)), detail);
+    rows.append(row);
+  }
+}
+
+async function loadDaily(force = false) {
+  if (!state || !['overview','reports'].includes(view)) return;
+  const pane = view;
+  const input = $(pane==='overview'?'#plan-date':'#summary-date');
+  const date = input.value, config = state.config;
+  const batch = state.rebookingBatch?.date===date ? state.rebookingBatch : null;
+  const key = JSON.stringify([pane, date, config.equipments, config.windows, config.dateWindows?.[date],
+    config.exclusions, state.assignmentRevision, state.accounts, state.jobs.filter(j => j.date===date),
+    batch?.id, batch?.state, batch?.processed]);
+  if (!force && key===dailyKey) return;
+  dailyKey = key;
+  const request = ++dailyRequest;
+  const current = () => request===dailyRequest && pane===view && date===input.value;
+  if (dailyDates.get(pane)!==date) {
+    dailyDates.set(pane,date);
+    const message = date ? '正在读取预约计划…' : '请选择目标预约日期。';
+    if (pane==='overview') {
+      $('#plan-release-date').textContent = '';
+      $('#plan-list').replaceChildren(make('p','plan-empty muted',message));
+    } else {
+      $('#summary-stats').textContent = message;
+      $('#summary-accounts').replaceChildren();
+      $('#summary-rows').replaceChildren();
+    }
+  }
+  if (!date) return;
+  try {
+    const report = await api('summary',{date});
+    if (!current()) return;
+    if (pane==='overview') renderPlan(report);
+    else renderSummary(report);
+  } catch (error) {
+    if (current()) {
+      dailyDates.delete(pane);
+      toast(error.message,true);
+      const message = '读取预约计划失败。';
+      if (pane==='overview') $('#plan-list').replaceChildren(make('p','plan-empty muted',message));
+      else $('#summary-stats').textContent = message;
+    }
+  }
+}
 function exportResult(r){$('#last-export').textContent=(r.files||[r.file]).join('\n');toast('已导出至本机文件夹');}
-$('#refresh-summary').addEventListener('click',loadSummary);$('#summary-date').addEventListener('change',loadSummary);
+$('#refresh-summary').addEventListener('click',()=>loadDaily(true));$('#summary-date').addEventListener('change',()=>loadDaily());
 $('#export-summary').addEventListener('click',async()=>{try{exportResult(await api('summary/export',{date:$('#summary-date').value}));}catch(e){toast(e.message,true);}});
 $('#export-backup').addEventListener('click',async()=>{
   const button=$('#export-backup');button.disabled=true;
