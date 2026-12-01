@@ -85,7 +85,12 @@ async function createManager(options = {}) {
         if (req.method === 'GET' && url.pathname === '/api/state') {
           const plan = scheduler.plan(7, true);
           const jobs = Object.values(store.data.jobs).sort((a, b) => b.releaseAt - a.releaseAt).slice(0, 200);
-          return send(200, { application: 'cellstation-manager', desktop: Boolean(options.desktop), pendingStart, desktopSettings: options.desktopIntegration?.status() || null, operations: operations?.publicState(), siteAppointments:siteAppointments?.publicState(), autoActivation:autoActivation?.publicState(), wechat: wechat?.publicState(), updates: options.updater?.publicState(), csrfToken: csrf, serverTime: clock(), config: store.data.config, accounts: store.accounts(), windows: WINDOWS, plan, jobs, scheduledSessions:worker.sessionState?.()||null, rebookingBatch:reviews.batchState?.()||null, rebookingCounts:reviews.batchCounts?.()||{}, events: store.data.events, bindings: store.data.bindings, assignmentRevision: store.data.assignmentRevision, version: '2.0.8' });
+          const historyJobId = url.searchParams.get('historyJobId');
+          const historySelection = historyJobId ? {
+            id: historyJobId,
+            job: Object.hasOwn(store.data.jobs, historyJobId) ? store.data.jobs[historyJobId] : null,
+          } : undefined;
+          return send(200, { application: 'cellstation-manager', desktop: Boolean(options.desktop), pendingStart, desktopSettings: options.desktopIntegration?.status() || null, operations: operations?.publicState(), siteAppointments:siteAppointments?.publicState(), autoActivation:autoActivation?.publicState(), wechat: wechat?.publicState(), updates: options.updater?.publicState(), csrfToken: csrf, serverTime: clock(), config: store.data.config, accounts: store.accounts(), windows: WINDOWS, plan, jobs, historySelection, scheduledSessions:worker.sessionState?.()||null, rebookingBatch:reviews.batchState?.()||null, rebookingCounts:reviews.batchCounts?.()||{}, events: store.data.events, bindings: store.data.bindings, assignmentRevision: store.data.assignmentRevision, version: '2.0.9' });
         }
         if (req.method === 'PUT' && url.pathname === '/api/wechat') return send(200, await wechat.update(await body(req)));
         if (req.method === 'POST' && url.pathname === '/api/wechat/test') { await body(req); return send(200, await wechat.test()); }
@@ -132,7 +137,11 @@ async function createManager(options = {}) {
           const input=await body(req);if(shuttingDown||pendingStart)throw new Error('程序正在启动或退出，请稍后重新预约');
           await siteAppointments.cancel('正在手动重新预约');return send(200,await reviews.rebook(input.jobId,input.requestId));
         }
-        if (req.method === 'POST' && url.pathname === '/api/summary') return send(200, operations.summary((await body(req)).date));
+        if (req.method === 'POST' && url.pathname === '/api/summary') {
+          const report = operations.summary((await body(req)).date);
+          const recordedJobIds = report.rows.map(job => job.id).filter(id => Object.hasOwn(store.data.jobs, id));
+          return send(200, { ...report, recordedJobIds });
+        }
         if (req.method === 'POST' && url.pathname === '/api/summary/export') return send(200, operations.exportSummary((await body(req)).date));
         if (req.method === 'POST' && url.pathname === '/api/backup/export') {
           const input = await body(req);
