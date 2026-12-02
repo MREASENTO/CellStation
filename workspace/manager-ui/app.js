@@ -33,9 +33,8 @@ const steps = { scheduled_session_new:"定时账号登录",scheduled_session_reu
 let state, restoreToken, view = 'overview', controlPending = false, offset = 0;
 let historyJobId = null;
 let stateRequest = 0, appliedStateRequest = 0;
-let dailyRequest = 0, dailyKey;
-const dailyDates = new Map();
-const dateFollow = new DateFollow(), siteDateFollow=new DateFollow(0), dateIds = ['plan-date','summary-date','exclusion-date','assignment-date','site-date'];
+let dailyRequest = 0, dailyKey, dailyDate;
+const dateFollow = new DateFollow(), siteDateFollow=new DateFollow(0), dateIds = ['plan-date','exclusion-date','assignment-date','site-date'];
 const dateModel=id=>id==='site-date'?siteDateFollow:dateFollow;
 const dateButtons = new Map();
 function syncDates(now = Date.now() + offset) {
@@ -49,7 +48,7 @@ function syncDates(now = Date.now() + offset) {
     action.title = follow ? '按北京时间自动更新日期；可选择其他日期' : '当前为手动日期；点击恢复自动更新';
   }
   if (!state) return;
-  if (changed.includes(view==='overview'?'plan-date':'summary-date')) loadDaily();
+  if (changed.includes('plan-date')) loadDaily();
   if (changed.includes('assignment-date')) loadAssignment(true).catch(e=>toast(e.message,true));
   if (changed.includes('site-date')&&view==='site'){renderSite();startSiteRead();}
 }
@@ -255,13 +254,16 @@ $('#add-team').addEventListener('click',()=>editTeam());for(const id of ['close-
 $('#team-form').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;try{await api('team',{...(f.elements.id.value?{id:f.elements.id.value}:{}),name:f.elements.name.value,profileId:f.elements.profileId.value});$('#team-dialog').close();await refresh();toast('团队人员已保存');}catch(error){toast(error.message,true);}});
 function renderPlan(report) {
   const root = $('#plan-list');
+  const collapsed = new Set([...root.querySelectorAll('.plan-group:not([open])')].map(group => group.dataset.windowId));
   root.replaceChildren();
   $('#plan-release-date').textContent = report.releaseDate + ' 开放';
   const recorded = new Set(report.recordedJobIds);
   const slots = report.rows.filter(j => (j.selected && j.equipmentEnabled !== false) || recorded.has(j.id));
-  for (const window of state.windows) {
-    const list = slots.filter(j => j.windowId === window.id);
+  const windowIds = new Set(state.windows.map(window => window.id));
+  for (const window of [...state.windows, null]) {
+    const list = slots.filter(j => window ? j.windowId === window.id : !windowIds.has(j.windowId));
     if (!list.length) continue;
+    list.sort((a, b) => a.start.localeCompare(b.start) || (a.equipmentOrder || 0) - (b.equipmentOrder || 0));
     const count = test => list.filter(test).length;
     const total = count(j => !['disabled', 'skipped'].includes(j.status));
     const confirmed = count(j => jobTone(j)==='good');
@@ -279,11 +281,35 @@ function renderPlan(report) {
     }
     const times = [...new Set(list.map(j => j.windowLabel).filter(Boolean))];
     const owners = [...new Set(list.map(identity))];
-    const group = make('div', 'plan-group');
-    group.append(make('strong', '', times.join(' / ') || window.start+'–'+window.end), make('small', 'muted', owners.join('、')), result);
+    const group = make('details', 'plan-group'), head = make('summary', 'plan-group-head');
+    group.dataset.windowId = window?.id || 'historical';
+    group.open = !collapsed.has(group.dataset.windowId);
+    const title = times.join(' / ') || (window ? window.start+'–'+window.end : '历史时段');
+    head.append(make('strong', '', title), make('small', 'muted', owners.join('、')), result);
+    group.append(head);
+    for (const job of list) group.append(renderPlanSlot(job, recorded.has(job.id)));
     root.append(group);
   }
   if (!root.childElementCount) root.append(make('p', 'plan-empty muted', '所选日期暂无预约计划。'));
+}
+
+function renderPlanSlot(job, recorded) {
+  const row = make('div', 'slot-row'), context = make('div', 'slot-context'), outcome = make('div', 'slot-outcome');
+  const tone = jobTone(job), message = shortMessage(job.review?.message || job.message);
+  const status = make('span', 'slot-status '+tone);
+  const indicator = make('span', 'slot-indicator', { good:'✓', bad:'✕', review:'?', muted:'·' }[tone]);
+  indicator.setAttribute('aria-hidden', 'true');
+  status.append(indicator, make('span', '', jobLabel(job)));
+  context.append(make('strong', '', job.start+'–'+job.end),
+    make('span', 'muted', (job.equipment?.equipmentName || '历史设备')+' · '+identity(job)));
+  outcome.append(status);
+  if (recorded) outcome.append(button('查看执行记录', () => {
+    showView('history', job.id);
+    $('#history-title').focus();
+  }));
+  row.append(context, outcome);
+  if (message && tone!=='good') row.append(make('small', 'slot-note', message));
+  return row;
 }
 
 function renderBatchRebooking() {
@@ -520,12 +546,11 @@ function showView(name, jobId = null) {
   const node = document.querySelector(`.nav[data-view="${name}"]`);
   document.querySelectorAll('.nav').forEach(n => n.classList.toggle('active', n===node));
   document.querySelectorAll('.view').forEach(n => n.classList.toggle('active', n.id==='view-'+view));
-  const title = node.textContent.replace(/[◈◉◎▦⊘≡✓▤⚙0-9]/g,'').trim();
+  const title = node.textContent.replace(/[◈◉◎▦⊘≡✓⚙0-9]/g,'').trim();
   $('#page-title').textContent = $('#breadcrumb').textContent = title;
   const descriptions = {
-    overview:'查看下一次开放时间和所选日期的预约计划。',
+    overview:'查看下一次开放时间和所选日期的各时段结果。',
     history:'逐条查看预约结果、核对和补约记录。',
-    reports:'按日期查看各设备结果和各账号的预约时长。',
     settings:'修改后自动保存，后续任务使用新配置。',
     windows:'每日从启用账号中随机分配，可手动调整。',
   };
@@ -546,15 +571,6 @@ $('#history-all').addEventListener('click', () => {
 async function control(enabled){await window.cellStationFlush();if(enabled){controlPending=true;render();}try{await api('control',{enabled});toast(enabled?'调度已启动；实际任务准备时连接网站并登录':'调度已暂停');}finally{controlPending=false;await refresh();}}
 $('#control-button').addEventListener('click',()=> (batchActive()?stopBatch():control(!(state.config.enabled||state.pendingStart||controlPending||state.jobs.some(j=>['checking','saving'].includes(j.manualRebooking?.state))))).catch(e=>toast(e.message,true)));
 $('#cancel-start').addEventListener('click',()=>control(false).catch(e=>toast(e.message,true)));
-$('#simulate-button').addEventListener('click', () => {
-  const date = $('#plan-date').value;
-  if (!date) return;
-  $('#summary-date').value = date;
-  dateFollow.edit('summary-date', date, Date.now()+offset);
-  syncDates();
-  showView('reports');
-  $('#summary-date').focus();
-});
 $('#plan-date').addEventListener('change', () => {
   if (!state) return;
   renderBatchRebooking();
@@ -605,9 +621,8 @@ function renderSummary(report) {
     `已错过 ${report.missed || 0}`, `待核对 ${report.uncertain}`, `待网站恢复 ${report.recovering || 0}`,
     `待执行 ${report.pending}`, `跳过 ${report.skipped}`,
   ].join(' · ');
-  const accounts = $('#summary-accounts'), rows = $('#summary-rows');
+  const accounts = $('#summary-accounts');
   accounts.replaceChildren();
-  rows.replaceChildren();
   for (const account of report.byAccount) {
     const row = make('tr');
     row.append(make('td', '', identity(account)), make('td', '', account.plannedMinutes/60), make('td', '', account.confirmedHours));
@@ -619,67 +634,59 @@ function renderSummary(report) {
     row.append(empty);
     accounts.append(row);
   }
-  const recorded = new Set(report.recordedJobIds);
-  const sorted = [...report.rows].sort((a,b) => b.start.localeCompare(a.start) || (a.equipmentOrder||0)-(b.equipmentOrder||0));
-  for (const job of sorted) {
-    const row = make('tr'), detail = make('td');
-    const message = shortMessage(job.review?.message || job.message);
-    if (message) detail.append(make('span','summary-note',message));
-    if (recorded.has(job.id)) detail.append(button('查看执行记录', () => {
-      showView('history', job.id);
-      $('#history-title').focus();
-    }));
-    if (!detail.childElementCount) detail.textContent = '—';
-    row.append(make('td', '', job.start+'–'+job.end), make('td', '', job.equipment?.equipmentName||'历史设备'),
-      make('td', '', identity(job)), make('td','status-'+job.status+' '+jobTone(job),jobLabel(job)), detail);
-    rows.append(row);
-  }
+  $('#plan-summary').hidden = false;
+}
+
+function showDailyPlaceholder(message) {
+  $('#plan-release-date').textContent = '';
+  $('#plan-list').replaceChildren(make('p','plan-empty muted',message));
+  $('#plan-summary').hidden = true;
 }
 
 async function loadDaily(force = false) {
-  if (!state || !['overview','reports'].includes(view)) return;
-  const pane = view;
-  const input = $(pane==='overview'?'#plan-date':'#summary-date');
+  if (!state || view!=='overview') return;
+  const input = $('#plan-date');
   const date = input.value, config = state.config;
   const batch = state.rebookingBatch?.date===date ? state.rebookingBatch : null;
-  const key = JSON.stringify([pane, date, config.equipments, config.windows, config.dateWindows?.[date],
+  const key = JSON.stringify([date, config.equipments, config.windows, config.dateWindows?.[date],
     config.exclusions, state.assignmentRevision, state.accounts, state.jobs.filter(j => j.date===date),
     batch?.id, batch?.state, batch?.processed]);
   if (!force && key===dailyKey) return;
   dailyKey = key;
   const request = ++dailyRequest;
-  const current = () => request===dailyRequest && pane===view && date===input.value;
-  if (dailyDates.get(pane)!==date) {
-    dailyDates.set(pane,date);
-    const message = date ? '正在读取预约计划…' : '请选择目标预约日期。';
-    if (pane==='overview') {
-      $('#plan-release-date').textContent = '';
-      $('#plan-list').replaceChildren(make('p','plan-empty muted',message));
-    } else {
-      $('#summary-stats').textContent = message;
-      $('#summary-accounts').replaceChildren();
-      $('#summary-rows').replaceChildren();
-    }
+  const current = () => request===dailyRequest && view==='overview' && date===input.value;
+  if (dailyDate!==date) {
+    dailyDate = date;
+    $('#plan-export-path').textContent = '';
+    showDailyPlaceholder(date ? '正在读取预约计划…' : '请选择目标预约日期。');
   }
   if (!date) return;
   try {
     const report = await api('summary',{date});
     if (!current()) return;
-    if (pane==='overview') renderPlan(report);
-    else renderSummary(report);
-  } catch (error) {
+    renderPlan(report);
+    renderSummary(report);
+  } catch {
     if (current()) {
-      dailyDates.delete(pane);
-      toast(error.message,true);
-      const message = '读取预约计划失败。';
-      if (pane==='overview') $('#plan-list').replaceChildren(make('p','plan-empty muted',message));
-      else $('#summary-stats').textContent = message;
+      dailyKey = undefined;
+      showDailyPlaceholder('读取预约计划失败，稍后自动重试。');
     }
   }
 }
 function exportResult(r){$('#last-export').textContent=(r.files||[r.file]).join('\n');toast('已导出至本机文件夹');}
-$('#refresh-summary').addEventListener('click',()=>loadDaily(true));$('#summary-date').addEventListener('change',()=>loadDaily());
-$('#export-summary').addEventListener('click',async()=>{try{exportResult(await api('summary/export',{date:$('#summary-date').value}));}catch(e){toast(e.message,true);}});
+$('#export-summary').addEventListener('click', async event => {
+  const action = event.currentTarget, date = $('#plan-date').value;
+  action.disabled = true;
+  try {
+    const result = await api('summary/export', {date});
+    exportResult(result);
+    if ($('#plan-date').value===date) $('#plan-export-path').textContent = result.files.join('\n');
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    action.disabled = false;
+  }
+});
 $('#export-backup').addEventListener('click',async()=>{
   const button=$('#export-backup');button.disabled=true;
   try{
