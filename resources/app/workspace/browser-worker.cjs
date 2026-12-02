@@ -1,4 +1,5 @@
 'use strict';
+const { DEFAULT_CAPTCHA_RETRIES } = require('./schedule-logic.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { automaticLogin } = require('./auto-login.cjs');
@@ -47,7 +48,7 @@ class BrowserWorker {
       let credentials = await this.store.credentials(accountId, job?.runtime?.account);
       try {
         await this.login(page, credentials.username, credentials.password, this.work, {
-          onStep: job?.onStep, captchaRetries: (job?.runtime?.config || this.store.data.config).retryPolicy?.captchaRetries ?? 2,
+          onStep: job?.onStep, captchaRetries: (job?.runtime?.config || this.store.data.config).retryPolicy?.captchaRetries ?? DEFAULT_CAPTCHA_RETRIES,
           deadline: job ? (job.recovery?.state==='running' ? Math.min(this.clock()+90000,Date.parse(`${job.date}T${job.start}:00+08:00`)-1) : job.releaseAt + (job.runtime?.config || this.store.data.config).graceSeconds * 1000) : this.clock() + 90000,now:this.clock,
         });
       }

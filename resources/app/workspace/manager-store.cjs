@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { WINDOWS, assignmentWindows, windowsFor, validateDateWindows, validDate, addDays, shanghaiDate, defaults, validateWindows, validateSelection, validateSchedules, shuffleAssignments, validateExclusions, validateRetryPolicy, validateReviewPolicy } = require('./schedule-logic.cjs');
+const { DEFAULT_CAPTCHA_RETRIES, WINDOWS, assignmentWindows, windowsFor, validateDateWindows, validDate, addDays, shanghaiDate, defaults, validateWindows, validateSelection, validateSchedules, shuffleAssignments, validateExclusions, validateRetryPolicy, validateReviewPolicy } = require('./schedule-logic.cjs');
 class ManagerStore {
   constructor(directory, vault = require('./vault.cjs')) {
     fs.mkdirSync(directory, { recursive: true });
@@ -45,6 +45,13 @@ class ManagerStore {
     this.data.config.exclusions ||= [];
     this.data.config.reviewPolicy=validateReviewPolicy(this.data.config.reviewPolicy||defaults().reviewPolicy);
     this.data.config.retryPolicy = validateRetryPolicy({ ...defaults().retryPolicy, ...this.data.config.retryPolicy });
+    if (!this.data.captchaRetryBudgetMigration) {
+      const policy = this.data.config.retryPolicy;
+      if (policy.captchaRetries > 0 && policy.captchaRetries < DEFAULT_CAPTCHA_RETRIES) {
+        policy.captchaRetries = DEFAULT_CAPTCHA_RETRIES;
+      }
+      this.data.captchaRetryBudgetMigration = 1;
+    }
     // A crash after entering saving may have created a booking. Never silently resubmit.
     for (const job of Object.values(this.data.jobs)) {
       if (job.status === 'saving') { job.status = 'needs_review'; job.message = '上次在保存期间中断，请在网站核对；不会自动重试'; }

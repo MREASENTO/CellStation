@@ -49,7 +49,7 @@ function syncDates(now = Date.now() + offset) {
   }
   if (!state) return;
   if (changed.includes('plan-date')) loadDaily();
-  if (changed.includes('assignment-date')) loadAssignment(true).catch(e=>toast(e.message,true));
+  if (view==='accounts' && changed.includes('assignment-date')) loadAssignment().catch(e=>toast(e.message,true));
   if (changed.includes('site-date')&&view==='site'){renderSite();startSiteRead();}
 }
 for (const id of dateIds) {
@@ -113,8 +113,8 @@ function render() {
   const chip=$('#running-state'); chip.textContent=caption; chip.className='state-chip '+((state.pendingStart||controlPending)?'checking':state.config.enabled?(active?.status==='saving'?'saving':'running'):'paused');
   const control=$('#control-button'); control.textContent=(state.pendingStart||controlPending)?'取消启动':state.config.enabled?'暂停调度':'启动调度'; control.disabled=false;
   const network=state.operations?.network;
-  const notices=[];if(network==='offline')notices.push('网络已断开，可能影响预约。请检查连接。');if(state.config.enabled&&!selectedCount)notices.push('尚未勾选预约窗口；请前往“时段与随机分配”选择。');if(selectedCount>enabled.length)notices.push('所选窗口多于启用账号，未分配的窗口不会执行；请调整窗口或启用更多账号。');$('#runtime-warning').hidden=!notices.length;$('#runtime-warning').textContent=notices.join(' ');
-  window.cellStationRenderV100?.(state); renderSettings(); renderPersonal(); renderSite(); renderAccounts(); renderTeam(); renderWindows(); renderAssignment(); if(view==='windows')loadAssignment().catch(e=>toast(e.message,true));
+  const notices=[];if(network==='offline')notices.push('网络已断开，可能影响预约。请检查连接。');if(state.config.enabled&&!selectedCount)notices.push('尚未勾选预约窗口；请在“账号管理 → 时段与分配”中选择。');if(selectedCount>enabled.length)notices.push('所选窗口多于启用账号，未分配的窗口不会执行；请调整窗口或启用更多账号。');$('#runtime-warning').hidden=!notices.length;$('#runtime-warning').textContent=notices.join(' ');
+  window.cellStationRenderV100?.(state); renderSettings(); renderPersonal(); renderSite(); renderAccounts(); renderTeam(); renderWindows(); renderAssignment(); if(view==='accounts')loadAssignment().catch(e=>toast(e.message,true));
   renderBatchRebooking();
   if (view==='history') { renderBatchResults(); renderHistory(); renderActivity(); }
   loadDaily();
@@ -552,7 +552,7 @@ function showView(name, jobId = null) {
     overview:'查看下一次开放时间和所选日期的各时段结果。',
     history:'逐条查看预约结果、核对和补约记录。',
     settings:'修改后自动保存，后续任务使用新配置。',
-    windows:'每日从启用账号中随机分配，可手动调整。',
+    accounts:'管理预约账号、时段与每日分配。',
   };
   $('#page-description').textContent = descriptions[view] || '';
   if (view==='history' && state) {
@@ -560,7 +560,7 @@ function showView(name, jobId = null) {
     if (jobId) refresh();
   }
   if (view==='site') startSiteRead();
-  if (view==='windows') loadAssignment().catch(e=>toast(e.message,true));
+  if (view==='accounts') loadAssignment().catch(e=>toast(e.message,true));
   loadDaily(true);
 }
 for (const node of document.querySelectorAll('.nav')) node.addEventListener('click', () => showView(node.dataset.view));
@@ -722,7 +722,10 @@ $('#confirm-restore').addEventListener('click',async()=>{
   catch(e){clearRestore();$('#restore-result').hidden=false;$('#restore-result').textContent='导入未完成：'+e.message+'。请重新选择文件预览。';toast(e.message,true);}finally{button.disabled=false;}
 });
 for(const [id,route] of [['open-exports','exports/open']])$('#'+id).addEventListener('click',async()=>{try{await api(route,{});}catch(e){toast(e.message,true);}});
-function hashView(){const n=document.querySelector('.nav[data-view="'+location.hash.slice(1).replace(/[^a-z]/g,'')+'"]');if(n)n.click();}
+function hashView(){
+  const name=location.hash.slice(1).replace(/[^a-z]/g,'');
+  document.querySelector(`.nav[data-view="${name==='windows'?'accounts':name}"]`)?.click();
+}
 window.addEventListener('focus',()=>{if(state)syncDates();});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state)syncDates();});
 window.addEventListener('hashchange',hashView);hashView();refresh();setInterval(refresh,2000);setInterval(updateClock,100);

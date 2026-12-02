@@ -4,7 +4,7 @@ const { randomUUID } = require('node:crypto');
 const { automaticLogin } = require('./auto-login.cjs');
 const { openEquipment, ensureWeek, calendarComponents } = require('./reservation.cjs');
 const { rulesFor } = require('./equipment.cjs');
-const { validDate,windowsFor } = require('./schedule-logic.cjs');
+const { DEFAULT_CAPTCHA_RETRIES, validDate,windowsFor } = require('./schedule-logic.cjs');
 const { recorder }=require('./timeline.cjs');
 const { minutes, assessComponents } = require('./booking-logic.cjs');
 const { safeError, captureFailure } = require('./support-files.cjs');
@@ -112,7 +112,7 @@ class Reviews {
     await page.goto('https://healthlab.zs-hospital.sh.cn/cf/main/login',{waitUntil:'domcontentloaded',timeout:45000});
     const work = path.join(this.root,'work','review');fs.mkdirSync(work,{recursive:true});
     let credentials = await this.store.credentials(target.account.id,target.account);
-    try { await this.login(page,credentials.username,credentials.password,work,{captchaRetries:this.store.data.config.retryPolicy?.captchaRetries??2,deadline:this.clock()+90000,now:this.clock}); }
+    try { await this.login(page,credentials.username,credentials.password,work,{captchaRetries:this.store.data.config.retryPolicy?.captchaRetries??DEFAULT_CAPTCHA_RETRIES,deadline:this.clock()+90000,now:this.clock}); }
     finally { credentials.password=undefined;credentials=undefined; }
     await this.open(page,target.rules);
     return entry;

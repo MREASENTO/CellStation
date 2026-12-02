@@ -32,14 +32,22 @@ let networkTimer;
 const autoStarted = process.argv.includes('--autostart');
 const startupName = process.env.CELLSTATION_STARTUP_NAME || 'CellStation';
 app.setAppUserModelId(startupName);
-async function quit() {
-  if (exitStarted) return;
+async function quit(beforeShutdown) {
+  if (exitStarted) return false;
   exitStarted = true;
   if (mainWindow && !mainWindow.isDestroyed()) {
-    try { await mainWindow.webContents.executeJavaScript('window.cellStationFlush?.()'); } catch (error) { exitStarted = false; show(); dialog.showErrorBox('更改尚未保存', error.message); return; }
+    try { await mainWindow.webContents.executeJavaScript('window.cellStationFlush?.()'); }
+    catch (error) {
+      exitStarted = false;
+      if (!beforeShutdown) { show(); dialog.showErrorBox('更改尚未保存', error.message); }
+      return false;
+    }
   }
+  try {
+    if (beforeShutdown && !beforeShutdown()) { exitStarted = false; return false; }
+  } catch (error) { exitStarted = false; throw error; }
   if (manager) {
-    manager.suspendAutomaticStart();manager.cancelPendingStart();
+    manager.prepareToExit();manager.cancelPendingStart();
     desktop.schedulerIntent(manager.store.data.config.enabled);
     manager.store.setEnabled(false);
     await manager.scheduler.pausePrepared();
@@ -51,6 +59,7 @@ async function quit() {
   clearInterval(networkTimer);
   tray?.destroy();
   app.exit(0);
+  return true;
 }
 function show(view) { if (!mainWindow) return; if (view === 'history') mainWindow.loadURL(manager.url + '/#history'); mainWindow.show(); if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.focus(); }
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -77,11 +86,19 @@ else {
     manager = await require('./workspace/manager-server.cjs').createManager({ port: 0, desktop: true, pauseOnStart: true, desktopIntegration: desktop, updater: updates, onStartupProgress: check => { const finished=check.items.filter(i=>i.status!=='running').length;startupProgress({message:check.items.at(-1)?.title||'本地检查',percent:Math.round(10+finished/3*50),detail:check.items.at(-1)?.detail}); }, onJob: job => desktop.notify(job), onControl: enabled => desktop.schedulerIntent(enabled) });
     // Required checks complete before the main management window exists.
     await manager.operations.checkLocal();
-    startupProgress({message:'本地检查通过，正在检查更新…',percent:65});
-    await updates.startup();
+    startupProgress({message:'本地检查通过，正在准备管理界面…',percent:65});
     nativeTheme.themeSource = manager.store.data.config.theme || 'system';
     mainWindow = new BrowserWindow({ width: 1400, height: 940, minWidth: 940, minHeight: 680, title: 'CellStation · 实验预约', backgroundColor: '#f5f6f1', icon: path.join(__dirname, 'assets', 'icon.ico'), show: false, webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true } });
-    mainWindow.webContents.setWindowOpenHandler(({ url }) => { try { const target=new URL(url);if(target.protocol==='https:'&&['github.com','sct.ftqq.com','www.pushplus.plus','cloud.tencent.com'].includes(target.hostname)) shell.openExternal(url); } catch {} return { action: 'deny' }; });
+    mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+      try {
+        const target = new URL(url);
+        const allowed = ['github.com','sct.ftqq.com','www.pushplus.plus','cloud.tencent.com'].includes(target.hostname);
+        if ((allowed && target.protocol==='https:') || target.href==='https://healthlab.zs-hospital.sh.cn/genee/') {
+          shell.openExternal(url).catch(error=>console.error('OPEN_EXTERNAL_ERROR',error.message));
+        }
+      } catch {}
+      return { action: 'deny' };
+    });
     mainWindow.webContents.on('will-navigate', (event, url) => { if (new URL(url).origin !== manager.url) event.preventDefault(); });
     mainWindow.on('close', event => { if (!quitting) { event.preventDefault(); mainWindow.hide(); } });
     mainWindow.on('minimize', event => { if (!quitting) { event.preventDefault(); mainWindow.hide(); } });
@@ -103,7 +120,7 @@ else {
     tray.on('balloon-show', () => { manager.store.event('notification', 'Windows已显示系统提醒'); });
     desktop.replayUncertain(Object.values(manager.store.data.jobs));
     powerMonitor.on('suspend', () => manager.operations.suspend());
-    powerMonitor.on('resume', () => { manager.operations.resume(); manager.autoActivation.tick().catch(()=>{});manager.scheduler.tick().catch(() => {}); });
+    powerMonitor.on('resume', () => { manager.operations.resume(); manager.autoActivation.tick().catch(()=>{});manager.scheduler.tick().catch(() => {}); updates.poll().catch(()=>{}); });
     manager.operations.networkStatus(net.isOnline());
     networkTimer = setInterval(() => manager.operations.networkStatus(net.isOnline()), 30000);
     startupProgress({message:'正在加载预约管理界面…',percent:95});
@@ -117,6 +134,7 @@ else {
       catch(error){if(error.code!=='START_CANCELLED')tray.displayBalloon({title:'CellStation · 预约未自动开始',content:'请打开管理窗口检查账号、设备和时段配置，预约保持暂停。',iconType:'warning',respectQuietTime:true});}
     }
     manager.allowAutomaticStart();
+    updates.startup().catch(error=>console.error('BACKGROUND_UPDATE_ERROR',error.message));
     console.log('DESKTOP_READY', JSON.stringify({autoStarted,schedulingEnabled:manager.store.data.config.enabled,autoActivation:manager.autoActivation.publicState().status}));
   }).catch(error => { console.error('DESKTOP_START_ERROR', error.message); dialog.showErrorBox('CellStation启动失败', error.message); quitting = true; app.exit(1); });
 }

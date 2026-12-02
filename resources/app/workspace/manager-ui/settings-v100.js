@@ -6,9 +6,7 @@
     if(w&&!dirty.has('wechat')){for(const [id,key]of [['wechat-enabled','enabled'],['wechat-success','success'],['wechat-failure','failure']])$('#'+id).checked=w[key];$('#wechat-provider').value=w.provider;$('#wechat-key').placeholder=w.hasKey?'密钥已加密保存，留空保留':w.provider==='wecom'?'粘贴完整的企业微信群机器人Webhook地址':'粘贴服务网站提供的密钥';}
     notificationFields();
     $('#wechat-status').textContent=w?.error|| (w?.hasKey?`密钥已保存 · ${w.enabled?'通知已开启':'通知未开启'}${w.queued?' · 待处理 '+w.queued+' 条':''}${w.lastSentAt?' · 最近发送 '+fmt(Date.parse(w.lastSentAt),true):''}`:'尚未配置微信推送服务');
-    const u=current.updates;$('#update-auto').disabled=!u;
-    if(u){if(!dirty.has('updates')){$('#update-auto').checked=u.auto;$('#update-mirrors').value=u.mirrors.join('\n');}$('#update-status').textContent=u.message;$('#update-progress').value=u.progress||0;$('#update-install').hidden=!u.availableVersion;$('#update-install').disabled=['installing','downloading','checking'].includes(u.status);}
-    else $('#update-status').textContent='自动更新暂不可用。';
+    renderUpdates(current.updates,current.serverTime);
     const key=JSON.stringify([current.config.equipments,current.config.windows]);if(key===deviceKey||dirty.has('equipments')||[...dirty].some(k=>k.startsWith('equipment-plan-'))||document.activeElement.closest?.('#equipment-list input,#equipment-list select'))return;deviceKey=key;
     const root=$('#equipment-list');root.replaceChildren();
     for(const [index,item]of current.config.equipments.entries()){
@@ -20,6 +18,30 @@
       const remove=button('移除',async()=>{await api('equipments',{equipments:current.config.equipments.filter(e=>e.equipmentId!==item.equipmentId)},'PUT');preview=null;await refresh();},'button subtle');remove.disabled=current.config.equipments.length===1;actions.append(remove);row.append(scheduleEditor(item));root.append(row);
     }
   };
+  function renderUpdates(update,now){
+    const version=update?.availableVersion;
+    const installing=['installing','downloading'].includes(update?.status);
+    const busy=installing||update?.status==='checking';
+    const nav=$('.nav[data-view="settings"]');
+    $('#nav-update-dot').hidden=!version;
+    nav.setAttribute('aria-label',version?`程序设置，有新版本 ${version}`:'程序设置');
+    nav.title=version?`发现新版本 ${version}`:'';
+    $('#update-auto').disabled=!update;
+    $('#update-check').disabled=!update||busy;
+    $('#update-install').hidden=!version;
+    $('#update-install').disabled=busy;
+    $('#update-status').textContent=update?.message||'请在桌面版检查更新。';
+    $('#update-progress').hidden=!installing;
+    $('#update-progress').value=update?.progress||0;
+    const time=$('#update-install-time');
+    time.hidden=!update?.autoInstallAt||installing||update.autoInstallAt<=now;
+    time.textContent=time.hidden?'':fmt(update.autoInstallAt,true).slice(0,16)+' 后将在预约空闲时自动安装。';
+    if(update&&!dirty.has('updates')){
+      $('#update-auto').checked=update.auto;
+      $('#update-mirrors').value=update.mirrors.join('\n');
+    }
+    $('#update-mirrors').disabled=!update;
+  }
   function scheduleEditor(item){
     const details=make('details','device-schedule');details.dataset.equipmentId=item.equipmentId;details.open=openDevices.has(item.equipmentId);details.addEventListener('toggle',()=>{if(details.open)openDevices.add(item.equipmentId);else openDevices.delete(item.equipmentId);});
     const s=item.bookingSchedule||{},summary=make('summary','',s.dateMode==='single'?'预约计划 · '+s.dateFrom:s.dateMode==='range'?'预约计划 · '+s.dateFrom+' 至 '+s.dateTo:'预约计划 · 不限日期');details.append(summary);
