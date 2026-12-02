@@ -29,6 +29,8 @@ async function createManager(options = {}) {
   let scheduler;
   let worker;
   let shuttingDown = false;
+  let exiting = false;
+  let apiWrites = 0;
   let application;
   let operations;
   let reviews;
@@ -73,14 +75,19 @@ async function createManager(options = {}) {
     const port = server.address()?.port;
     const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
     if (!allowedHosts.includes(req.headers.host)) return send(403, { error: '仅允许本机访问' });
-    if (!store || shuttingDown) return send(503, { error: '服务正在启动或退出' });
+    if (!store || shuttingDown || exiting) return send(503, { error: '服务正在启动或退出' });
     const url = new URL(req.url, `http://${req.headers.host}`);
+    let tracksWrite = false;
     try {
       if (url.pathname.startsWith('/api/')) {
         if (!['GET', 'HEAD'].includes(req.method)) {
           if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) return send(403, { error: '跨来源请求已拒绝' });
           const token = req.headers['x-csrf-token'];
           if (typeof token !== 'string' || token.length !== csrf.length || !crypto.timingSafeEqual(Buffer.from(token), Buffer.from(csrf))) return send(403, { error: '请求校验失败，请刷新页面' });
+          if (!url.pathname.startsWith('/api/updates/')) {
+            tracksWrite = true;
+            apiWrites++;
+          }
         }
         if (req.method === 'GET' && url.pathname === '/api/state') {
           const plan = scheduler.plan(7, true);
@@ -90,7 +97,7 @@ async function createManager(options = {}) {
             id: historyJobId,
             job: Object.hasOwn(store.data.jobs, historyJobId) ? store.data.jobs[historyJobId] : null,
           } : undefined;
-          return send(200, { application: 'cellstation-manager', desktop: Boolean(options.desktop), pendingStart, desktopSettings: options.desktopIntegration?.status() || null, operations: operations?.publicState(), siteAppointments:siteAppointments?.publicState(), autoActivation:autoActivation?.publicState(), wechat: wechat?.publicState(), updates: options.updater?.publicState(), csrfToken: csrf, serverTime: clock(), config: store.data.config, accounts: store.accounts(), windows: WINDOWS, plan, jobs, historySelection, scheduledSessions:worker.sessionState?.()||null, rebookingBatch:reviews.batchState?.()||null, rebookingCounts:reviews.batchCounts?.()||{}, events: store.data.events, bindings: store.data.bindings, assignmentRevision: store.data.assignmentRevision, version: '2.0.10' });
+          return send(200, { application: 'cellstation-manager', desktop: Boolean(options.desktop), pendingStart, desktopSettings: options.desktopIntegration?.status() || null, operations: operations?.publicState(), siteAppointments:siteAppointments?.publicState(), autoActivation:autoActivation?.publicState(), wechat: wechat?.publicState(), updates: options.updater?.publicState(), csrfToken: csrf, serverTime: clock(), config: store.data.config, accounts: store.accounts(), windows: WINDOWS, plan, jobs, historySelection, scheduledSessions:worker.sessionState?.()||null, rebookingBatch:reviews.batchState?.()||null, rebookingCounts:reviews.batchCounts?.()||{}, events: store.data.events, bindings: store.data.bindings, assignmentRevision: store.data.assignmentRevision, version: '3.0.0' });
         }
         if (req.method === 'PUT' && url.pathname === '/api/wechat') return send(200, await wechat.update(await body(req)));
         if (req.method === 'POST' && url.pathname === '/api/wechat/test') { await body(req); return send(200, await wechat.test()); }
@@ -273,6 +280,7 @@ async function createManager(options = {}) {
       res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] });
       fs.createReadStream(path.join(PUBLIC, file)).pipe(res);
     } catch (error) { send(400, { error: String(error.message).slice(0, 900), diagnosticId: error.diagnosticId }); }
+    finally { if (tracksWrite) apiWrites--; }
   });
   // Claim the listening port before touching persistent state, so a second launcher
   // cannot reset a live scheduler's job state.
@@ -305,7 +313,9 @@ async function createManager(options = {}) {
     if (options.runScheduler !== false) siteAppointments.startDaily?.();
     if(options.runScheduler!==false)autoActivation.startTimer();
   } catch (error) { server.close(); throw error; }
-  application = { server, store, scheduler, worker, operations, reviews, siteAppointments, wechat, autoActivation, startScheduling:change=>changeScheduling(true,change),pauseScheduling:()=>changeScheduling(false),isStarting:()=>Boolean(startingPromise),suspendAutomaticStart:()=>{startupReady=false;},allowAutomaticStart:()=>{startupReady=true;autoActivation.tick().catch(()=>{});},controlRevision: () => controlRevision, setStartupPending: value => { pendingStart = Boolean(value); }, cancelPendingStart: () => { controlRevision++; pendingStart = false;autoActivation.invalidate(); }, url: `http://127.0.0.1:${server.address().port}`,
+  application = { server, store, scheduler, worker, operations, reviews, siteAppointments, wechat, autoActivation, startScheduling:change=>changeScheduling(true,change),pauseScheduling:()=>changeScheduling(false),isStarting:()=>Boolean(startingPromise),allowAutomaticStart:()=>{startupReady=true;autoActivation.tick().catch(()=>{});},controlRevision: () => controlRevision, setStartupPending: value => { pendingStart = Boolean(value); }, cancelPendingStart: () => { controlRevision++; pendingStart = false;autoActivation.invalidate(); }, url: `http://127.0.0.1:${server.address().port}`,
+    prepareToExit: () => { exiting = true; startupReady = false; },
+    hasPendingLocalWork: () => shuttingDown || exiting || pendingStart || equipmentTesting || apiWrites>0 || loginTests.size>0,
     close: async () => { if (shuttingDown) return; shuttingDown = true; controlRevision++; const notificationClosing=wechat.close(); operations.cancel();const autoClosing=autoActivation?.close(); clearInterval(scheduler.timer); await siteAppointments?.close(); await reviews?.close(); await scheduler.stop();await autoClosing;await startingPromise?.catch(()=>{}); await operations.checkPromise?.catch(() => {}); await operations.retentionPromise?.catch(() => {}); await notificationClosing; await new Promise(resolve => server.close(resolve)); },
   };
   return application;

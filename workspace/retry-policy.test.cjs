@@ -19,7 +19,7 @@ function pageFixture({ failures = Infinity, feedback = '验证码不正确' } = 
   return { page: { url: () => logged ? 'https://healthlab.zs-hospital.sh.cn/cf/main/!people/profile/index.1' : 'https://healthlab.zs-hospital.sh.cn/cf/main/login', waitForNavigation: async () => {}, waitForResponse: async () => ({ finished: async () => {} }), waitForTimeout: async () => {}, locator: selector => ({ screenshot: async () => {}, fill: async () => {}, count: async () => logged ? 0 : 1, innerText: async () => feedback, click: async () => { if (selector.startsWith('img')) refreshes++; else { submits++; logged = submits > failures; } } }) }, counts: () => ({ submits, refreshes }) };
 }
 test('retry settings migrate, persist and reject invalid values without changing saved state', () => {
-  const f = fixture(); assert.deepEqual(f.store.data.config.retryPolicy, { taskRetries: 2, captchaRetries: 2 });
+  const f = fixture(); assert.deepEqual(f.store.data.config.retryPolicy, { taskRetries: 2, captchaRetries: 9 });
   f.store.setRetryPolicy({ taskRetries: 0, captchaRetries: 7 });
   assert.deepEqual(new ManagerStore(f.root, vault).data.config.retryPolicy, { taskRetries: 0, captchaRetries: 7 });
   for (const invalid of [-1, 21, 1.5, '2', null, true]) assert.throws(() => validateRetryPolicy({ taskRetries: invalid, captchaRetries: 2 }), /0至20/);
@@ -45,6 +45,24 @@ test('captcha rejection enforces independent configured refresh counts including
     const f = pageFixture();
     await assert.rejects(automaticLogin(f.page, 'dummy', 'not-logged', base, { captchaRetries: limit, recognize: async () => 'abcd' }), error => error.code === 'CAPTCHA_RETRIES_EXHAUSTED' && error.retryable === false);
     assert.deepEqual(f.counts(), { submits: limit + 1, refreshes: limit });
+  }
+});
+test('default OCR stops after ten attempts and upgrades an enabled legacy budget once', async () => {
+  const page = pageFixture();
+  let reads = 0;
+  await assert.rejects(automaticLogin(page.page, 'dummy', 'not-logged', base, {
+    recognize: async () => { reads++; throw new Error('OCR 未返回有效的四位验证码'); },
+  }), error => error.code === 'CAPTCHA_RETRIES_EXHAUSTED' && !error.retryable);
+  assert.equal(reads, 10);
+  assert.deepEqual(page.counts(), { submits: 0, refreshes: 9 });
+  for (const [before, after] of [[5, 9], [0, 0], [12, 12]]) {
+    const { root, store } = fixture();
+    delete store.data.captchaRetryBudgetMigration;
+    store.setRetryPolicy({ taskRetries: 3, captchaRetries: before });
+    const upgraded = new ManagerStore(root, vault);
+    assert.deepEqual(upgraded.data.config.retryPolicy, { taskRetries: 3, captchaRetries: after });
+    upgraded.setRetryPolicy({ taskRetries: 3, captchaRetries: 3 });
+    assert.equal(new ManagerStore(root, vault).data.config.retryPolicy.captchaRetries, 3);
   }
 });
 test('unreadable OCR observes refresh limit and can succeed within a larger configured budget', async () => {

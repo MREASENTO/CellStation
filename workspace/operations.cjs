@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { WINDOWS, generateJobs, addDays, shanghaiDate, validDate, windowsFor, validateSchedules, validateDateWindows, validateWindows, validateExclusions, validateRetryPolicy, validateReviewPolicy } = require('./schedule-logic.cjs');
+const { defaults, WINDOWS, generateJobs, addDays, shanghaiDate, validDate, windowsFor, validateSchedules, validateDateWindows, validateWindows, validateExclusions, validateRetryPolicy, validateReviewPolicy } = require('./schedule-logic.cjs');
 const { recognizeCaptcha } = require('./ocr.cjs');
 const { archiveDiagnostics, safeError } = require('./support-files.cjs');
 const { Retention, validateRetention } = require('./retention.cjs');
@@ -189,7 +189,7 @@ class Operations {
     const reviewRebookEnabled=input.reviewRebookEnabled===undefined?this.store.data.config.reviewRebookEnabled:input.reviewRebookEnabled;if(typeof reviewRebookEnabled!=='boolean')throw new Error('备份中的首次复核后补约设置无效');
     const reviewPolicy=validateReviewPolicy(input.reviewPolicy||this.store.data.config.reviewPolicy);
     const autoActivationPolicy=require('./schedule-logic.cjs').validateAutoActivationPolicy(input.autoActivationPolicy||{enabled:this.store.data.config.autoActivateByPlan,pauseSeconds:this.store.data.config.autoActivationPauseSeconds});
-    const retryPolicy = validateRetryPolicy(input.retryPolicy || this.store.data.config.retryPolicy || { taskRetries: 2, captchaRetries: 2 });
+    const retryPolicy = validateRetryPolicy(input.retryPolicy || this.store.data.config.retryPolicy || defaults().retryPolicy);
     const equipment = require('./equipment.cjs').validateEquipment(input.equipment || this.store.data.config.equipment);
     const equipments = require('./equipment.cjs').validateEquipmentList(input.equipments || [equipment]);
     const theme = ['light', 'dark', 'system'].includes(input.theme) ? input.theme : this.store.data.config.theme;

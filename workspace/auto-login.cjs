@@ -3,13 +3,13 @@ const path = require('node:path');
 const { Writable } = require('node:stream');
 const readline = require('node:readline/promises');
 const { recognizeCaptcha } = require('./ocr.cjs');
-const { validateRetryPolicy } = require('./schedule-logic.cjs');
+const { DEFAULT_CAPTCHA_RETRIES, validateRetryPolicy } = require('./schedule-logic.cjs');
 
 function captchaExhausted(limit) {
   const error = new Error(`验证码/OCR未通过，已用完配置的${limit}次刷新重试，已停止登录`);
   error.code = 'CAPTCHA_RETRIES_EXHAUSTED'; error.retryable = false; return error;
 }
-async function automaticLogin(page, username, password, work, { recognize = recognizeCaptcha, captchaRetries = 2, deadline = Infinity, now = Date.now, onStep = () => {} } = {}) {
+async function automaticLogin(page, username, password, work, { recognize = recognizeCaptcha, captchaRetries = DEFAULT_CAPTCHA_RETRIES, deadline = Infinity, now = Date.now, onStep = () => {} } = {}) {
   validateRetryPolicy({ taskRetries: 0, captchaRetries });
   const checkDeadline = () => { if (now() >= deadline) { const error = new Error('登录准备已超过执行时间，未继续提交'); error.retryable = false; throw error; } };
   const url = new URL(page.url());

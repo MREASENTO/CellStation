@@ -1,5 +1,6 @@
 'use strict';
 const DAY = 86400000;
+const DEFAULT_CAPTCHA_RETRIES = 9; // The initial OCR attempt does not use a refresh.
 const WINDOWS = [
   { id: 'w1', start: '08:30', end: '10:30' },
   { id: 'w2', start: '11:00', end: '13:00' },
@@ -104,7 +105,7 @@ function generateJobs(config, accounts, releaseDate, days = 1, includeDisabled =
   return [...unique.values()].sort((a, b) => a.releaseAt - b.releaseAt || a.equipmentOrder - b.equipmentOrder);
 }
 function defaults() {
-  return { enabled: false, enabledAt: null, autoActivateByPlan:false, autoActivationPauseSeconds:1800, catchUpEnabled:true, reviewRebookEnabled:true, personalAccountId:null, prewarmSeconds: 90, graceSeconds: 60, shuffleDaily: true, dateWindows: {}, exclusions: [], reviewPolicy:{retryIntervalMinutes:5}, retryPolicy: { taskRetries: 2, captchaRetries: 2 },
+  return { enabled: false, enabledAt: null, autoActivateByPlan:false, autoActivationPauseSeconds:1800, catchUpEnabled:true, reviewRebookEnabled:true, personalAccountId:null, prewarmSeconds: 90, graceSeconds: 60, shuffleDaily: true, dateWindows: {}, exclusions: [], reviewPolicy:{retryIntervalMinutes:5}, retryPolicy: { taskRetries: 2, captchaRetries: DEFAULT_CAPTCHA_RETRIES },
     equipment: require('./equipment.cjs').defaultEquipment(), theme: 'system', windows: WINDOWS.map(w => ({ id: w.id, enabled: true })) };
 }
 function shuffleAssignments(config, accounts, locked = {}, randomInt = require('node:crypto').randomInt) {
@@ -119,4 +120,4 @@ function shuffleAssignments(config, accounts, locked = {}, randomInt = require('
   for (const window of enabled.filter(w => !mapping[w.id])) mapping[window.id] = candidates.shift() || null;
   return mapping;
 }
-module.exports = { validateAutoActivationPolicy, assignmentWindows, WINDOWS, windowsFor, validateDateWindows, shanghaiDate, addDays, generateJobs, validateWindows, validateSelection, validateSchedules, defaults, shuffleAssignments, validDate, validateExclusions, validateRetryPolicy, validateReviewPolicy };
+module.exports = { DEFAULT_CAPTCHA_RETRIES, validateAutoActivationPolicy, assignmentWindows, WINDOWS, windowsFor, validateDateWindows, shanghaiDate, addDays, generateJobs, validateWindows, validateSelection, validateSchedules, defaults, shuffleAssignments, validDate, validateExclusions, validateRetryPolicy, validateReviewPolicy };

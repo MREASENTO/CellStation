@@ -112,10 +112,10 @@ test('invalid OCR refreshes captcha image before re-reading; website captcha rej
   await automaticLogin(g.page, 'dummy', 'never-log-me', base, { recognize: async () => 'abcd' }); assert.deepEqual(g.stats(), { submits: 2, refreshes: 1 });
   assert.equal(captchaRejected('密码错误'), false);
 });
-test('password errors stop immediately and repeated invalid OCR stops after two refreshes', async () => {
+test('password errors stop immediately and repeated invalid OCR observes two configured refreshes', async () => {
   const f = fakePage({ rejection: '用户名或密码错误', successes: [false] });
   await assert.rejects(automaticLogin(f.page, 'dummy', 'secret', base, { recognize: async () => 'abcd' }), /账号密码错误/); assert.deepEqual(f.stats(), { submits: 1, refreshes: 0 });
-  const g = fakePage(); await assert.rejects(automaticLogin(g.page, 'dummy', 'secret', base, { recognize: async () => { throw new Error('OCR 未返回有效的四位验证码'); } }), /OCR/); assert.deepEqual(g.stats(), { submits: 0, refreshes: 2 });
+  const g = fakePage(); await assert.rejects(automaticLogin(g.page, 'dummy', 'secret', base, { captchaRetries: 2, recognize: async () => { throw new Error('OCR 未返回有效的四位验证码'); } }), /OCR/); assert.deepEqual(g.stats(), { submits: 0, refreshes: 2 });
 });
 test('failure diagnostics mask inputs, strip query secrets and ZIP excludes credentials', async () => {
   const f = fixture(); let masked;
