@@ -33,36 +33,40 @@
 
       <section id="view-overview" class="view active">
         <div class="equipment"><div class="equipment-icon">⌁</div><div><strong id="equipment-name">加载仪器…</strong><span id="equipment-detail">备注：cell</span></div><div class="equipment-end"><span class="mini-dot"></span>30 min / 次</div></div>
-        <section class="panel personal-access"><div><h2>预约网站</h2><p>选择本人账号和设备，打开预约日历。</p></div><div class="personal-controls"><label>本人账号<select id="personal-account" aria-label="本人账号"></select></label><label>设备<select id="personal-equipment" aria-label="预约设备"></select></label><button id="open-personal-site" class="button primary">打开预约日历</button></div></section>
-        <div class="stats">
-          <article><span class="stat-label">下一次开放</span><strong id="stat-next">--:--</strong><small id="stat-next-sub">配置时段后生成计划</small><small id="next-countdown"></small></article>
-          <article><span class="stat-label">已分配窗口</span><strong><span id="stat-windows">0</span><em>/ 5</em></strong><small>每个窗口 4 次 × 30 分钟</small></article>
-          <article><span class="stat-label">可用账号</span><strong id="stat-accounts">0</strong><small>最多启用5个账号，每天随机分配</small></article>
-          <article><span class="stat-label">今日成功</span><strong id="stat-success">0</strong><small id="stat-success-sub">实际保存或检测为已存在</small></article>
+        <div class="overview-layout">
+          <aside class="overview-tools" aria-label="预约网站与概览指标">
+            <section class="panel personal-access"><div><h2>预约网站</h2><p>选择本人账号和设备，打开预约日历。</p></div><div class="personal-controls"><label>本人账号<select id="personal-account" aria-label="本人账号"></select></label><label>设备<select id="personal-equipment" aria-label="预约设备"></select></label><button id="open-personal-site" class="button primary">打开预约日历</button></div></section>
+            <div class="stats">
+              <article><span class="stat-label">下一次开放</span><strong id="stat-next">--:--</strong><small id="stat-next-sub">配置时段后生成计划</small><small id="next-countdown"></small></article>
+              <article><span class="stat-label">已分配窗口</span><strong><span id="stat-windows">0</span><em>/ 5</em></strong><small>每个窗口 4 次 × 30 分钟</small></article>
+              <article><span class="stat-label">可用账号</span><strong id="stat-accounts">0</strong><small>最多启用5个账号，每天随机分配</small></article>
+              <article><span class="stat-label">今日成功</span><strong id="stat-success">0</strong><small id="stat-success-sub">实际保存或检测为已存在</small></article>
+            </div>
+          </aside>
+          <section class="panel plan-panel">
+            <div class="panel-head">
+              <div><h2>预约计划</h2><p>目标预约日期 <input id="plan-date" type="date" aria-label="目标预约日期"></p></div>
+              <div class="plan-toolbar">
+                <button id="batch-rebook" class="button primary" type="button" disabled>批量重新预约</button>
+                <button id="batch-stop" class="button subtle" type="button" hidden>停止批量</button>
+              </div>
+            </div>
+            <div id="batch-live" class="batch-live" hidden>
+              <p id="batch-status" role="status"></p>
+              <progress id="batch-progress" value="0" max="1" aria-label="批量重新预约进度"></progress>
+            </div>
+            <div class="plan-caption"><span>开放时间 = 使用时段结束时间 − 7 天</span><b id="plan-release-date"></b></div>
+            <details id="plan-summary" class="plan-summary" hidden>
+              <summary><strong>当日统计与导出</strong><span id="summary-stats"></span></summary>
+              <div class="table-wrap"><table aria-label="按账号统计"><thead><tr><th scope="col">账号</th><th scope="col">计划小时</th><th scope="col">已确认小时</th></tr></thead><tbody id="summary-accounts"></tbody></table></div>
+              <div class="plan-export">
+                <button id="export-summary" class="button subtle" type="button">导出 CSV 与 JSON</button>
+                <p id="plan-export-path" class="export-path" role="status"></p>
+              </div>
+            </details>
+            <div id="plan-list" class="plan-list"></div>
+          </section>
         </div>
-        <section class="panel plan-panel">
-          <div class="panel-head">
-            <div><h2>预约计划</h2><p>目标预约日期 <input id="plan-date" type="date" aria-label="目标预约日期"></p></div>
-            <div class="plan-toolbar">
-              <button id="batch-rebook" class="button primary" type="button" disabled>批量重新预约</button>
-              <button id="batch-stop" class="button subtle" type="button" hidden>停止批量</button>
-            </div>
-          </div>
-          <div id="batch-live" class="batch-live" hidden>
-            <p id="batch-status" role="status"></p>
-            <progress id="batch-progress" value="0" max="1" aria-label="批量重新预约进度"></progress>
-          </div>
-          <div class="plan-caption"><span>开放时间 = 使用时段结束时间 − 7 天</span><b id="plan-release-date"></b></div>
-          <details id="plan-summary" class="plan-summary" hidden>
-            <summary><strong>当日统计与导出</strong><span id="summary-stats"></span></summary>
-            <div class="table-wrap"><table aria-label="按账号统计"><thead><tr><th scope="col">账号</th><th scope="col">计划小时</th><th scope="col">已确认小时</th></tr></thead><tbody id="summary-accounts"></tbody></table></div>
-            <div class="plan-export">
-              <button id="export-summary" class="button subtle" type="button">导出 CSV 与 JSON</button>
-              <p id="plan-export-path" class="export-path" role="status"></p>
-            </div>
-          </details>
-          <div id="plan-list" class="plan-list"></div>
-        </section>
       </section>
 
       <section id="view-site" class="view"><div class="panel"><div class="panel-head"><div><h2>网站预约</h2><p>保留过去30天和今天起8天的预约；成功后增量同步，打开与翻页使用本地缓存。</p></div><div class="site-toolbar"><label>设备<select id="site-equipment" aria-label="网站预约设备"></select></label><label>查看日期 <input id="site-date" type="date" aria-label="网站预约使用日期"></label><button id="refresh-site" class="button primary">立即更新</button></div></div><div class="site-calendar-bar"><div class="site-week-switch"><button id="site-prev" class="button subtle" aria-label="上一周">‹</button><strong id="site-week-label"></strong><button id="site-next" class="button subtle" aria-label="下一周">›</button></div><div class="site-view-tools"><label class="check-label"><input id="site-all-day" type="checkbox">显示全天</label><button id="site-now" class="button subtle">定位当前</button></div><div class="site-legend"><span class="legend-ours">本团队</span><span class="legend-other">非本团队</span><span class="legend-unknown">待确认</span></div></div><p id="site-summary" class="site-summary" role="status">选择日期后读取网站预约。</p><div id="site-calendar-scroll" class="site-calendar-scroll"><div id="site-calendar" class="site-calendar" aria-label="网站每周预约日历"></div></div><p id="site-empty" class="site-empty" hidden></p><div id="site-errors" class="site-errors" hidden></div><div class="panel-footer">人员可在“账号管理 → 团队人员”中添加或编辑；网站身份编号可区分同名人员。日历默认定位到预约时段；每日补全缓存，预约确认后增量更新；已确认的本团队记录无变化时继续复用，时间标记实时移动。缓存仅用于查看，实际预约前仍实时核对网站。</div></div></section>
@@ -98,7 +102,7 @@
           <div id="activity-list"></div>
         </details>
       </section>
-      
+
       <section id="view-settings" class="view">
         <div class="panel support-panel" id="update-settings"><h2>版本与自动更新</h2><p>CellStation 3.0.0 · <a href="https://github.com/MREASENTO/CellStation" target="_blank" rel="noreferrer">GitHub 项目</a></p><label class="check-label"><input type="checkbox" id="update-auto">发现新版本 30 分钟后自动安装</label><p>程序运行时每 10 分钟后台检查，安装会避开预约准备和执行。</p><p id="update-status" role="status">正在读取更新状态…</p><p id="update-install-time" class="footnote" hidden></p><progress id="update-progress" value="0" max="100" aria-label="更新进度" hidden></progress><div class="inline-actions"><button id="update-check" class="button subtle" type="button" disabled>检查更新</button><button id="update-install" class="button primary" type="button" hidden>立即更新并重启</button></div><details><summary>国内更新源</summary><p>应用更新优先从CNB仓库增量拉取，失败回退GitHub；运行环境变化时才下载完整包。检查清单优先CNB，之后尝试国内下载加速和GitHub直连。可填写自行部署的HTTPS更新清单镜像，每行一个；清单必须有本项目签名，无法验证的更新不会安装。</p><textarea id="update-mirrors" rows="3" aria-label="国内更新清单镜像" placeholder="https://你的域名/latest.json"></textarea><p>更新仅替换程序文件，保留data中的账号和记录。临近预约或任务进行中会推迟安装，网络不可用时继续启动当前版本。</p></details></div>
         <div class="panel" id="equipment-settings"><div class="device-configuration"><div><h2>预约仪器与设备计划</h2><p>按名称检索后添加设备，可启用、移除和上下调整顺序。同一时段依次预约全部启用设备。</p><p id="equipment-current"></p></div><div class="device-search"><input id="equipment-query" maxlength="200" aria-label="仪器名称" placeholder="输入设备完整名称或关键词"><button id="equipment-detect" class="button primary" type="button">检测设备</button><button id="equipment-search" class="button subtle">按名称检索</button><p id="equipment-detection" role="status"></p><div id="equipment-results"></div><div id="equipment-list" aria-label="预约设备顺序"></div></div></div></div><div id="settings-health" class="settings-health"><div class="panel"><div class="panel-head"><div><h2>网站与账号检测（可选）</h2><p>本地运行环境、Chrome与OCR在主窗口打开前检查；启动调度不要求网站连通或登录成功；实际任务准备时再连接、登录并检查仪器。</p></div><button id="run-healthcheck" class="button primary">检测网站与账号</button></div><div id="startup-check" class="panel-footer"></div><div class="health-toolbar"><strong id="health-status">尚未自检</strong><button id="cancel-start" class="button subtle" hidden>取消启动预约</button></div><div id="health-items" class="health-items"></div><div class="panel-footer">本地必要自检在每次打开程序时完成。网站或登录暂时失败也可启动等待；此处手动检测仅供参考，不发送微信。实际任务先按设置短间隔重试；网络/服务器故障按5分钟恢复原账号、原设备和原时段，使用开始后停止；已进入保存阶段仅查询核对。失败提醒按微信设置发送。检测不会提交预约。</div></div><div class="panel support-panel"><h2>失败诊断与人工核对</h2><p>失败时保存输入框遮盖后的截图和诊断说明，不导出密码、Cookie或完整网页。执行记录中可按条导出诊断ZIP。</p><p id="retry-explanation">重试次数按程序设置执行。保存结果不明确时立即复核，首次未确认则按设置间隔再次复核；仍未确认停止并明确提醒自主复核。不会自动再次提交保存。</p></div></div><div class="panel"><div class="panel-head"><div><h2>启动与系统提醒</h2><p>设置开机启动、恢复调度和Windows失败提醒。</p></div><span class="local-badge">修改后自动保存</span></div>

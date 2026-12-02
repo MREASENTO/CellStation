@@ -23,7 +23,6 @@
 
 .review,.status-needs_review,.status-failed.review{color:var(--warn);font-weight:750}.review-actions{display:flex;flex-wrap:wrap;gap:4px;margin:7px 0}#toast.review{color:var(--warn);background:var(--panel);border-color:var(--warn)}#failure-review-actions{margin-bottom:12px}
 
-.plan-panel{max-width:46rem}
 .plan-group{padding:0}
 .plan-group-head{flex-wrap:wrap;gap:6px 12px;padding:12px 24px;cursor:pointer}
 .plan-group-head::before{content:'▸';color:var(--accent)}
@@ -80,6 +79,15 @@
 .site-home-link:hover{color:#fff}
 #update-settings .inline-actions{margin:12px 0}
 #account-schedules{margin-top:20px}
+@media(min-width:1151px){
+  .overview-layout{display:grid;grid-template-columns:minmax(0,min(56%,52rem)) minmax(0,1fr);align-items:start;gap:22px}
+  .overview-layout>.plan-panel{grid-column:1;grid-row:1}
+  .overview-tools{grid-column:2;grid-row:1;min-width:0;position:sticky;top:20px}
+  .overview-tools .stats,.overview-tools .personal-controls{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .overview-tools .personal-controls{display:grid;width:100%}
+  .overview-tools .personal-controls select{min-width:0;width:100%}
+  .overview-tools .personal-controls>.button{grid-column:1/-1;justify-self:start}
+}
 @media(max-width:850px){
   .plan-group .slot-row{grid-template-columns:minmax(0,1fr) minmax(6rem,auto)}
   .slot-context{display:flex;flex-wrap:wrap}

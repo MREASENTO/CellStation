@@ -52,7 +52,12 @@ async function main() {
     assert.equal(await rows.count(),2);
     assert.match(await rows.filter({hasText:'模拟设备 A'}).innerText(),/预约成功/);
     assert.match(await rows.filter({hasText:'模拟设备 B'}).innerText(),/执行失败/);
-    assert.ok((await get('.plan-panel').boundingBox()).width<=736);
+    const plan = await get('.plan-panel').boundingBox();
+    const tools = await get('.overview-tools').boundingBox();
+    assert.ok(plan.width<=736);
+    assert.ok(tools.x>=plan.x+plan.width && tools.y===plan.y);
+    assert.equal(await get('.overview-tools .stats article').count(),4);
+    assert.equal(await get('.overview-tools #open-personal-site').isVisible(),true);
     const colors = await rows.evaluateAll(elements=>elements.map(row=>getComputedStyle(row).backgroundColor));
     assert.notEqual(colors[0],colors[1]);
     const statuses = await rows.locator('.slot-status').evaluateAll(elements=>elements.map(status=>Math.round(status.getBoundingClientRect().left)));
@@ -101,6 +106,7 @@ async function main() {
     await nav('overview');
     for (const width of [940,390]) {
       await page.setViewportSize({width,height:844});
+      assert.ok((await get('.overview-tools').boundingBox()).y < (await get('.plan-panel').boundingBox()).y);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
       assert.equal(await get('#plan-list').evaluate(element=>element.scrollWidth>element.clientWidth),false);
     }
@@ -108,7 +114,7 @@ async function main() {
     assert.deepEqual(errors,[]);
     fs.writeFileSync(path.join(output,'界面验证.json'),JSON.stringify({
       passed:true, realReservationsSubmitted:0, realMessagesSent:0,
-      checks:['表格宽度、交替底色与结果对齐','当日统计移至时段列表顶部','账号页调整时段与分配',
+      checks:['宽屏右栏含原预约入口及四项指标，窄屏恢复单列','表格宽度、交替底色与结果对齐','当日统计移至时段列表顶部','账号页调整时段与分配',
         '更新置顶、提示圆点与预计时间','侧栏医院网站链接、窄屏和 OCR 设置'],
     },null,2));
     console.log('V300_UI_OK');
