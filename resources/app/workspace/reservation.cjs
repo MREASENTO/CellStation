@@ -2,9 +2,33 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { work, outputs } = require('./runtime-paths.cjs');
-const { planSlot, assessComponents } = require('./booking-logic.cjs');
+const { planSlot, assessComponents, minutes } = require('./booking-logic.cjs');
 const readRules = () => JSON.parse(fs.readFileSync(path.join(__dirname, 'booking-rules.json'), 'utf8'));
 const dialogForm = page => page.locator('.dialog_block:visible form').filter({ has: page.locator('textarea[name="description"]') });
+const OPENING_MARGIN = 5000;
+const CLOCK_WAIT_LIMIT = 20000;
+const clockNow = options => (options.now || Date.now)();
+const openAfter = (plan, options) => Math.max(plan.release * 1000, Number.isFinite(options.releaseAt) ? options.releaseAt : 0) + OPENING_MARGIN;
+const timingError = (message, code) => Object.assign(new Error(message), { code, retryable:false });
+const shanghaiTime = at => new Date(at + 28800000).toISOString().slice(0, 19).replace('T', ' ');
+
+function checkActionDeadline(plan, options) {
+  options.beforeAction?.();
+  const now = clockNow(options);
+  if (!Number.isFinite(now)) throw timingError('无法确认本机时间，停止操作', 'BOOKING_CLOCK_UNCONFIRMED');
+  if (now >= plan.start * 1000 || now >= (options.deadline ?? Infinity)) {
+    throw timingError('已超过该时段的预约执行窗口，停止操作', 'BOOKING_WINDOW_EXPIRED');
+  }
+  return now;
+}
+
+function assertOpen(plan, options, serverTime) {
+  const now = checkActionDeadline(plan, options), earliest = openAfter(plan, options);
+  if (now < earliest) throw timingError('预约开放等待尚未结束', 'BOOKING_NOT_OPEN');
+  if (!Number.isFinite(serverTime) || serverTime < earliest) {
+    throw timingError('未能确认网站已过预约开放边界，停止操作', 'BOOKING_CLOCK_UNCONFIRMED');
+  }
+}
 
 async function openEquipment(page, rules) {
   const { catalogue, normalizeName } = require('./equipment.cjs');
@@ -26,10 +50,15 @@ async function checkAvailability(page, plan, options = {}) {
   const userId = profile?.match(/index\.(\d+)/)?.[1];
   if (!userId) throw require('./scheduled-sessions.cjs').expired('无法确认当前登录账号，需重新登录核对');
   await options.onIdentity?.(userId);
-  const readAt=Date.now(),components=await calendarComponents(page, weekStart),calendarSnapshot={components,weekStart,readAt,checkedAt:Date.now()},assessment = assessComponents(components, plan, userId);
+  let serverTime = null;
+  const readAt = Date.now();
+  const components = await calendarComponents(page, weekStart, at => {
+    serverTime = serverTime === null ? at : Math.min(serverTime, at);
+  });
+  const calendarSnapshot={components,weekStart,readAt,checkedAt:Date.now()},assessment = assessComponents(components, plan, userId);
   const {coveringOurs,oneOwner,teamMatch}=require('./site-identity.cjs');
   const duplicate=coveringOurs(components,plan,[userId,...(options.profileIds?.()||[])],options.teamMembers?.()||[]);
-  if (duplicate) return { ...assessment, duplicate, userId, weekStart, calendarSnapshot };
+  if (duplicate) return { ...assessment, duplicate, userId, weekStart, calendarSnapshot, serverTime };
   if (assessment.conflicts.length) {
     const known=new Set([userId,...(options.profileIds?.()||[])]),conflicts=assessment.conflicts;
     const uncertain=conflicts.some(c=>!oneOwner(c.content)||known.has(oneOwner(c.content))||teamMatch(c.content,options.teamMembers?.()||[]))||!options.identitiesComplete?.();
@@ -37,7 +66,7 @@ async function checkAvailability(page, plan, options = {}) {
     if(uncertain)error.code='OWNERSHIP_UNCERTAIN';error.retryable=false;throw error;
   }
   console.log(`该账号当天现有约 ${assessment.usedMinutes} 分钟；每日120分钟为计划参考。本次仅新增30分钟。`);
-  return { ...assessment, userId, weekStart, calendarSnapshot };
+  return { ...assessment, userId, weekStart, calendarSnapshot, serverTime };
 }
 
 async function verifyForm(page, plan) {
@@ -61,7 +90,7 @@ async function verifyForm(page, plan) {
 
 async function preflightBooking(page, request, options = {}) {
   const rules = options.rules || readRules();
-  const plan = planSlot(rules, request || rules.currentRequest, Date.now() / 1000, options);
+  const plan = planSlot(rules, request || rules.currentRequest, clockNow(options) / 1000, options);
   const assessment = await checkAvailability(page, plan, options);
   options.onStep?.('availability_checked', '目标周、账号及冲突已核对');
   if (assessment.duplicate) {
@@ -69,18 +98,41 @@ async function preflightBooking(page, request, options = {}) {
     console.log('BOOKING_ALREADY_EXISTS', assessment.duplicate.id);
     return { plan, alreadyExists: true, reservationId: assessment.duplicate.id, userId:assessment.userId };
   }
-  return { plan, alreadyExists: false, userId: assessment.userId, weekStart: assessment.weekStart };
+  return { plan, alreadyExists: false, userId: assessment.userId, weekStart: assessment.weekStart, serverTime: assessment.serverTime };
+}
+
+async function preflightWhenOpen(page, request, options, initial) {
+  let result = initial ?? await preflightBooking(page, request, options);
+  const cutoff = Math.min(clockNow(options) + CLOCK_WAIT_LIMIT, options.deadline ?? Infinity);
+  for (let reads = 0; !result.alreadyExists; reads++) {
+    const now = checkActionDeadline(result.plan, options);
+    const earliest = openAfter(result.plan, options);
+    if (now >= earliest && Number.isFinite(result.serverTime) && result.serverTime >= earliest) return result;
+    if (now >= cutoff || reads >= CLOCK_WAIT_LIMIT / 1000) {
+      throw timingError('等待结束时仍未能确认网站已开放，未点击预约', 'BOOKING_CLOCK_UNCONFIRMED');
+    }
+    if (reads === 0) options.onStep?.('server_release_wait', '只读查询网站日历时间，等待开放后5秒');
+    const needed = Math.max(1000, earliest - now, Number.isFinite(result.serverTime) ? earliest-result.serverTime : 0);
+    await page.waitForTimeout(Math.min(2000, needed, cutoff-now));
+    checkActionDeadline(result.plan, options);
+    result = await preflightBooking(page, request, options);
+  }
+  return result;
 }
 async function prepareBooking(page, request, options = {}) {
   // The cached context only avoids a redundant query before opening the form.
   // commitBooking always obtains a fresh conflict/duplicate assessment before saving.
-  const candidate = planSlot(options.rules || readRules(), request, Date.now() / 1000, options);
+  const rules = options.rules || readRules();
+  const action = { ...options, rules, allowBeforeRelease:false };
+  request ||= rules.currentRequest;
+  const candidate = planSlot(rules, request, clockNow(action) / 1000);
   const cached = options.preflight;
   const matches = cached?.plan && ['date', 'start', 'end', 'equipmentId', 'remark'].every(key => cached.plan[key] === candidate[key]);
-  const result = matches ? { ...cached, plan: candidate } : await preflightBooking(page, request, options);
+  const result = await preflightWhenOpen(page, request, action, matches ? { ...cached, plan:candidate } : undefined);
   if (result.alreadyExists) return result;
-  const { plan } = result;
-  if (!await page.getByText('添加使用预约', { exact: true }).isVisible()) await selectSlot(page, plan.date, plan.startText, options);
+  const { plan, serverTime } = result;
+  if (!await page.getByText('添加使用预约', { exact: true }).isVisible()) await openSlot(page, plan, action, serverTime);
+  assertOpen(plan, action, serverTime);
   await dialogForm(page).locator('textarea[name="description"]').fill(plan.remark);
   await verifyForm(page, plan);
   options.onStep?.('form_verified', '预约时间与备注已填写核对');
@@ -90,7 +142,7 @@ async function prepareBooking(page, request, options = {}) {
 
 async function commitBooking(page, request, options = {}) {
   const rules = options.rules || readRules();
-  const plan = planSlot(rules, request || rules.currentRequest);
+  const plan = planSlot(rules, request || rules.currentRequest, clockNow(options) / 1000);
   const assessment = await checkAvailability(page, plan, options);
   options.onStep?.('final_availability_checked', '提交前重新读取日历，核实冲突与重复预约');
   if (options.expectedUserId && String(options.expectedUserId) !== String(assessment.userId)) throw new Error('登录账号与提前准备时不一致，未保存');
@@ -110,8 +162,10 @@ async function commitBooking(page, request, options = {}) {
   const onDialog = async dialog => { websiteAlert = require('./support-files.cjs').safeError(dialog.message()); options.onStep?.('website_alert', websiteAlert); await dialog.dismiss().catch(() => {}); };
   page.on('request', requestListener); page.on('dialog', onDialog);
   try {
-    // Exactly one save; the scheduler still gates this on the release time.
+    // Gate the single save on a fresh calendar read and the current task state.
+    assertOpen(plan, options, assessment.serverTime);
     if (options.beforeSave) await options.beforeSave();
+    assertOpen(plan, options, assessment.serverTime);
     options.onStep?.('save_click', '调用保存按钮');
     await form.locator('input[name="save"]').click({ timeout: 10000 });
     options.onStep?.('save_click_returned', '保存按钮点击返回，开始读回核对');
@@ -132,7 +186,7 @@ async function commitBooking(page, request, options = {}) {
       const error = new Error(`保存结果未确认，禁止自动重试。页面提示：${errors.slice(-1000)}`); error.websiteAlert = websiteAlert || undefined; throw error;
     }
     if (!match.content.includes(plan.remark)) throw new Error('预约已存在但备注未确认，禁止重复保存，请人工核查');
-    const confirmedAt = Date.now();
+    const confirmedAt = clockNow(options);
     options.onStep?.('record_verified', '已读回同账号、同时间、同备注的预约记录');
     notifyCalendar(options,calendarSnapshot);
     const result = { confirmedAt, status: 'created', reservationId: match.id, accountId: assessment.userId, equipment: rules.equipmentName, date: plan.date, start: plan.startText, end: plan.endText, remark: plan.remark, verifiedAt: new Date(confirmedAt).toISOString() };
@@ -164,7 +218,7 @@ async function ensureWeek(page, timestamp) {
   throw new Error('Too many calendar navigation steps');
 }
 
-async function calendarComponents(page, weekStart) {
+async function calendarComponents(page, weekStart, onServerTime) {
   const header = await page.locator('table.calendar_week th.header[q-static]').first().getAttribute('q-static');
   const calendarId = new URLSearchParams(header).get('calendarid');
   if (!calendarId) throw new Error('Calendar id not found');
@@ -172,7 +226,7 @@ async function calendarComponents(page, weekStart) {
   for (let start = 0; start < 5000; start += 50) {
     const url = new URL('/cf/main/!calendars/calendar', page.url());
     url.search = new URLSearchParams({ _ajax: '1', _object: 'week_components', _event: 'get', dtstart: String(weekStart), dtend: String(weekStart + 7 * 86400 - 1), calendar: calendarId, start: String(start), step: '50' }).toString();
-    const response = await page.request.get(url.href);
+    const response = await page.request.get(url.href, onServerTime ? {headers:{'Cache-Control':'no-cache'}} : undefined);
     if([401,403].includes(response.status?.())||response.url&&/\/login\/?$/.test(new URL(response.url()).pathname))throw require('./scheduled-sessions.cjs').expired();
     if (!response.ok()) throw new Error('Calendar data request failed');
     let data;
@@ -181,6 +235,11 @@ async function calendarComponents(page, weekStart) {
       throw error;
     }
     if (!Array.isArray(data.components)) throw new Error('Calendar data schema changed');
+    if (onServerTime && response.url && new URL(response.url()).origin === url.origin) {
+      const headers = response.headers?.() || {};
+      const at = Date.parse(headers.date || '');
+      if (Number.isFinite(at) && (headers.age === undefined || headers.age === '0')) onServerTime(at);
+    }
     result.push(...data.components);
     if (!data.components.length) return result;
   }
@@ -224,25 +283,35 @@ async function warmSlot(page, date, start) {
   if (selection.start !== timestamp || selection.end !== timestamp + 1800) throw new Error('Calendar hover time does not match target');
   return hover;
 }
-async function selectSlot(page, date, start, options = {}) {
-  const hover = await warmSlot(page, date, start);
+async function openSlot(page, plan, options, serverTime) {
+  const hover = await warmSlot(page, plan.date, plan.startText);
   let rejectDialog;
   const rejected = new Promise((_, reject) => { rejectDialog = reject; });
   const onDialog = async dialog => {
     const error = new Error('网站提示：' + require('./support-files.cjs').safeError(dialog.message()));
-    error.code = 'WEBSITE_REJECTED'; error.retryable = false; error.websiteAlert = error.message;
+    error.code = /最早提前|尚未开放|未到.*开放|未开放/.test(error.message) ? 'WEBSITE_NOT_OPEN' : 'WEBSITE_REJECTED';
+    error.retryable = false; error.websiteAlert = error.message;
     options.onStep?.('website_alert', error.message);
     await dialog.dismiss().catch(() => {});
     rejectDialog(error);
   };
   page.on('dialog', onDialog);
   try {
-    options.onStep?.('open_form', '日历事件已就绪，打开新增预约表单');
+    assertOpen(plan, options, serverTime);
+    options.onStep?.('open_form', '网站时间 '+shanghaiTime(serverTime)+' 已过开放边界，打开新增预约表单');
     const opened = hover.dispatchEvent('dblclick').then(() => dialogForm(page).locator('textarea[name="description"]').waitFor({ state: 'visible', timeout: 6000 }));
     await Promise.race([opened, rejected]);
     options.onStep?.('form_opened', '新增预约表单已打开');
   } finally { page.off('dialog', onDialog); }
-  console.log('BOOKING_DIALOG_OPEN', date, start);
+  console.log('BOOKING_DIALOG_OPEN', plan.date, plan.startText);
+}
+async function selectSlot(page, date, start, options = {}) {
+  const rules = options.rules || readRules();
+  const endMinute = minutes(start) + rules.slotMinutes;
+  const end = [Math.floor(endMinute/60), endMinute%60].map(n=>String(n).padStart(2,'0')).join(':');
+  const action = { ...options, rules, allowBeforeRelease:false };
+  const result = await preflightWhenOpen(page, {date,start,end}, action);
+  if (!result.alreadyExists) await openSlot(page, result.plan, action, result.serverTime);
 }
 // Booking workflow is developed against the observed UI. Only explicit save commits.
 async function control(page, command) {

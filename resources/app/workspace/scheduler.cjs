@@ -256,16 +256,20 @@ class Scheduler {
         this.store.job(job, { status: 'missed', recovery:this.finishedRecovery(job,'stopped'), message: '准备耗时过长，未补约' });
         return;
       }
-      job.onStep?.('release_reached', '已到开放时间，开始填写与提交');
-      const result = await this.worker.commit(job, () => {
+      job.onStep?.('release_reached', '已到本机计划时刻，开始核对网站开放时间');
+      const checkTask = () => {
         if (!this.store.data.config.enabled) throw new Error('调度已暂停，保存未执行');
         if(this.store.data.config.catchUpEnabled===false&&this.store.data.jobs[job.id]?.recovery?.origin==='catch-up'){const error=new Error('自动补尝试已关闭');error.code='CATCH_UP_DISABLED';throw error;}
         if (!this.assignmentMatches(job)) { const error = new Error('手动分配已修改，旧任务未保存'); error.code = 'ASSIGNMENT_CHANGED'; throw error; }
         const savingAt = this.clock();
         if (savingAt < job.releaseAt) throw Object.assign(new Error('尚未到开放时刻'), { code: 'BOOKING_NOT_OPEN' });
         if (savingAt > this.deadline(job)) throw new Error('已超过执行窗口');
+        return savingAt;
+      };
+      const result = await this.worker.commit(job, () => {
+        const savingAt = checkTask();
         this.store.job(job, { status: 'saving', savingAt, delayMs: savingAt - job.releaseAt, message: '正在提交一次预约' });
-      });
+      }, { beforeAction:checkTask, deadline:this.deadline(job) });
       const status = result.status === 'already_exists' ? 'already_exists' : 'success';
       const confirmedAt = result.confirmedAt || (result.verifiedAt ? Date.parse(result.verifiedAt) : this.clock());
       job.onStep?.('result_confirmed', status === 'success' ? '读回网站记录并核实成功' : '网站已有相同预约');
