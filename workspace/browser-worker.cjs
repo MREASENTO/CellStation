@@ -70,49 +70,45 @@ class BrowserWorker {
       session=await this.scheduledSessions.acquire(job,budget);
       for(;;){try{
         await this.locate(job,session);
-        const result=await this.bookingApi.preflightBooking(session.page,{date:job.date,start:job.start,end:job.end},{...this.identityOptions(job),allowBeforeRelease:true,rules:rulesFor(job.equipment),onStep:job.onStep});
+        const result=await this.bookingApi.preflightBooking(session.page,{date:job.date,start:job.start,end:job.end},{...this.identityOptions(job),now:this.clock,allowBeforeRelease:true,rules:rulesFor(job.equipment),onStep:job.onStep});
         if(result.alreadyExists)await this.releaseSession(job.accountId,job.id,true);
         else{session.preflight=result;await this.warm(session.page,job.date,job.start);job.onStep?.('slot_warmed','目标时间已提前预选，双击事件已准备；尚未打开表单或保存');}
         return result;
       }catch(error){if((!canRenewSession(error)&&!this.scheduledSessions.isExpired(session))||error.code==='LOGIN_IDENTITY_MISMATCH'||budget.remaining<=0)throw error;session=await this.scheduledSessions.reconnect(job,session,budget);}}
     }catch(error){await this.capture(job,'prepare',error,session?.page);await this.releaseSession(job.accountId,job.id);throw error;}
   }
-  async commit(job, beforeSave) {
+  async commit(job, beforeSave, timing = {}) {
     let session = (this.sessions.get(job.id) || this.sessions.get(job.accountId));
     if (!session) throw new Error('账号浏览器会话已关闭，未保存');
     const budget={remaining:1};let savePhase=false,healthy=false;
     try {
       const request = { date: job.date, start: job.start, end: job.end };
+      const action = {
+        ...this.identityOptions(job), rules:rulesFor(job.equipment), now:this.clock, releaseAt:job.releaseAt,
+        deadline:timing.deadline, onStep:job.onStep, beforeAction:()=>{
+          if (this.store.data.config.enabled===false) throw new Error('调度已暂停，保存未执行');
+          timing.beforeAction?.();
+        },
+      };
       for(;;){try{
       if(session.poolLease){
         await this.scheduledSessions.validate(job,session);
-        const fresh=await this.bookingApi.preflightBooking(session.page,request,{...this.identityOptions(job),rules:rulesFor(job.equipment),onStep:job.onStep});session.preflight=fresh;
-        job.onStep?.('scheduled_live_checked','开放后重新读取本时段预约，确认未预约且空闲才继续');
+        const fresh=await this.bookingApi.preflightBooking(session.page,request,action);session.preflight=fresh;
+        job.onStep?.('scheduled_live_checked','重新读取本时段预约及网站时间');
         if(fresh.alreadyExists){healthy=true;return{status:'already_exists',reservationId:fresh.reservationId};}
       }else if(session.page.isClosed())throw new Error('账号浏览器会话已关闭，未保存');
       let prepared;
-      for (;;) {
-        if (this.store.data.config.enabled === false) throw new Error('调度已暂停，保存未执行');
-        try { prepared = await this.bookingApi.prepareBooking(session.page, request, { ...this.identityOptions(job), rules: rulesFor(job.equipment), preflight: session.preflight, onStep: job.onStep }); break; }
-        catch (error) {
-          if (error.code !== 'WEBSITE_REJECTED') throw error;
-          const config = job.runtime?.config || this.store.data.config;
-          if (/最早提前|尚未开放|未到.*开放/.test(error.message) && this.clock() >= job.releaseAt) {
-            const count = this.store.data.jobs?.[job.id]?.retryCount || 0, limit = config.retryPolicy?.taskRetries ?? 2;
-            const delay = Math.min(1000, (count + 1) * 500), deadline = job.releaseAt + config.graceSeconds * 1000;
-            if (count >= limit || this.clock() + delay >= deadline) { error.retryable = false; throw error; }
-            this.store.job(job, { retryCount: count + 1, retryLimit: limit, message: `等待服务器开放（额外重试${count + 1}/${limit}）；尚未保存` });
-            job.onStep?.('server_release_wait', '服务器暂未开放，按配置短暂等待；与任务重试共用次数');
-            await session.page.waitForTimeout(delay); continue;
-          }
-          // Reconcile a booking that appeared while waiting, without another save.
-          const assessment = await this.bookingApi.preflightBooking(session.page, request, { ...this.identityOptions(job), rules: rulesFor(job.equipment), onStep: job.onStep });
-          if (assessment.alreadyExists) {healthy=true;return { status: 'already_exists', reservationId: assessment.reservationId };}
-          throw error;
-        }
+      action.beforeAction();
+      try { prepared = await this.bookingApi.prepareBooking(session.page, request, {...action, preflight:session.preflight}); }
+      catch (error) {
+        if (error.code !== 'WEBSITE_REJECTED') throw error;
+        // Reconcile a booking that appeared before the form opened, without saving.
+        const assessment = await this.bookingApi.preflightBooking(session.page, request, action);
+        if (assessment.alreadyExists) {healthy=true;return {status:'already_exists',reservationId:assessment.reservationId};}
+        throw error;
       }
       if (prepared.alreadyExists) {healthy=true;return { status: 'already_exists', reservationId: prepared.reservationId };}
-      const result=await this.bookingApi.commitBooking(session.page, request, { ...this.identityOptions(job), beforeSave:async()=>{savePhase=true;await beforeSave?.();}, expectedUserId: session.preflight?.userId, rules: rulesFor(job.equipment), onStep: job.onStep });if(!['created','already_exists'].includes(result?.status))throw new Error('网站未返回可确认的预约结果');healthy=true;return result;
+      const result=await this.bookingApi.commitBooking(session.page, request, { ...action, beforeSave:async()=>{savePhase=true;await beforeSave?.();}, expectedUserId: session.preflight?.userId ?? prepared.userId });if(!['created','already_exists'].includes(result?.status))throw new Error('网站未返回可确认的预约结果');healthy=true;return result;
       }catch(error){if(!session.poolLease||savePhase||(!canRenewSession(error)&&!this.scheduledSessions.isExpired(session))||error.code==='LOGIN_IDENTITY_MISMATCH'||budget.remaining<=0)throw error;session=await this.scheduledSessions.reconnect(job,session,budget);await this.locate(job,session);}}
     } catch (error) { await this.capture(job, 'commit', error, session.page); throw error; }
     finally { await this.releaseSession(job.accountId, job.id,healthy); }

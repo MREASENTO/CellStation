@@ -75,7 +75,7 @@ function rebook(reviews,id,requestId,options={}){
     reviews.store.job(job,{review:{...checkedReview(reviews.store.data.jobs[id],attempt,checkedAt,'not_found',message),state:'checking',stage:'manual_rebook',manualRequired:false,notice:undefined}});
    }
    gate();
-   const identity=require('./site-identity.cjs'),request={date:job.date,start:job.start,end:job.end},bookingOptions={rules:target.rules,onStep,onCalendar:snapshot=>reviews.onCalendar?.(job,snapshot),onIdentity:userId=>{if(entry.userId&&String(userId)!==entry.userId)throw new Error('登录身份已变化，未保存');return identity.recordIdentity(reviews.store,target.account.id,userId,target.account);},profileIds:()=>identity.knownIdentities(reviews.store).map(a=>a.profileId),teamMembers:()=>reviews.store.data.config.teamMembers||[],identitiesComplete:()=>identity.knownIdentities(reviews.store).length===reviews.store.data.accounts.length};
+   const identity=require('./site-identity.cjs'),request={date:job.date,start:job.start,end:job.end},bookingOptions={rules:target.rules,onStep,now:reviews.clock,releaseAt,beforeAction:()=>gate(),onCalendar:snapshot=>reviews.onCalendar?.(job,snapshot),onIdentity:userId=>{if(entry.userId&&String(userId)!==entry.userId)throw new Error('登录身份已变化，未保存');return identity.recordIdentity(reviews.store,target.account.id,userId,target.account);},profileIds:()=>identity.knownIdentities(reviews.store).map(a=>a.profileId),teamMembers:()=>reviews.store.data.config.teamMembers||[],identitiesComplete:()=>identity.knownIdentities(reviews.store).length===reviews.store.data.accounts.length};
    const first=await reviews.bookingApi.preflightBooking(entry.page,request,bookingOptions);gate();
    const prepared=first.alreadyExists?first:await reviews.bookingApi.prepareBooking(entry.page,request,{...bookingOptions,preflight:first});gate();
    const booked=prepared.alreadyExists?{status:'already_exists',reservationId:prepared.reservationId}:await reviews.bookingApi.commitBooking(entry.page,request,{...bookingOptions,expectedUserId:first.userId,beforeSave:()=>{
@@ -89,11 +89,12 @@ function rebook(reviews,id,requestId,options={}){
    reviews.store.job(job,{status,reservationId:booked.reservationId,confirmedAt,verifiedAt:new Date(confirmedAt).toISOString(),confirmationDelayMs:confirmedAt-job.releaseAt,submissionToConfirmationMs:attempt.submittedAt!==undefined?confirmedAt-attempt.submittedAt:undefined,message,review:job.review||needsPrecheck?{...reviews.store.data.jobs[id].review,state:'verified',stage:'finished',nextAt:null,manualRequired:false,notice:undefined,message}:undefined});
    sessionHealthy=true;
   }catch(error){
-   if(error.code==='BOOKING_NOT_OPEN'&&attempt.submittedAt===undefined){
-    const manualRebooking={...attempt,state:'not_open',finishedAt:reviews.clock(),message:waiting.message};
+   if(['BOOKING_NOT_OPEN','WEBSITE_NOT_OPEN'].includes(error.code)&&attempt.submittedAt===undefined){
+    const message=reviews.clock()<releaseAt?waiting.message:'网站开放边界尚未通过，未提交重新预约。';
+    const manualRebooking={...attempt,state:'not_open',finishedAt:reviews.clock(),message};
     reviews.store.job(job,{status:job.status,review:job.review,recovery:job.recovery,manualRebooking});
-    onStep('manual_rebook_finished',waiting.message);
-    return waiting;
+    onStep('manual_rebook_finished',message);
+    return {...waiting,message};
    }
    const message=safeError(error),diagnosticId=await captureFailure(reviews.root,job,'manual-rebook',error,entry?.page||reviews.sessions.get(id)?.page).catch(()=>undefined);
    patch({state:attempt.submittedAt!==undefined?'uncertain':'failed',finishedAt:reviews.clock(),message});onStep('manual_rebook_finished',message);
