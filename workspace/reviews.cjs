@@ -52,11 +52,12 @@ class Reviews {
   intervalText(){return this.intervalMs()/1000+'秒';}
   observe(job) {
     job=this.store.data.jobs[job.id]||job;if(job.status!=='needs_review')return job;
+    const permitRebooking=this.store.data.config.reviewRebookEnabled!==false&&!job.readOnlyReview;
     if(job.review?.protocol>=2){
-      if(job.review.protocol===2&&this.store.data.config.reviewRebookEnabled!==false&&!job.review.manualRequired&&(job.review.autoAttempts||0)<=1){const done=job.review.autoAttempts||0;return this.store.job(job,{review:{...job.review,protocol:3,state:'waiting',stage:done?'rebook':'immediate',nextAt:this.clock(),notice:undefined,message:done?'首次复核未确认，准备尝试一次补约':'等待首次复核'}});}
+      if(job.review.protocol===2&&permitRebooking&&!job.review.manualRequired&&(job.review.autoAttempts||0)<=1){const done=job.review.autoAttempts||0;return this.store.job(job,{review:{...job.review,protocol:3,state:'waiting',stage:done?'rebook':'immediate',nextAt:this.clock(),notice:undefined,message:done?'首次复核未确认，准备尝试一次补约':'等待首次复核'}});}
       return job;
     }
-    const protocol=this.store.data.config.reviewRebookEnabled===false?2:3,history=job.review?.checkedAt?[{stage:'legacy',checkedAt:job.review.checkedAt,message:job.review.message||'旧版复核记录'}]:[];
+    const protocol=permitRebooking?3:2,history=job.review?.checkedAt?[{stage:'legacy',checkedAt:job.review.checkedAt,message:job.review.message||'旧版复核记录'}]:[];
     const record=this.store.job(job,{review:{protocol,cycleId:randomUUID(),state:'waiting',stage:'immediate',nextAt:this.clock(),automatic:true,autoAttempts:0,attempts:job.review?.attempts||0,history,message:protocol===3?'等待立即复核；未确认时核对空闲后补约一次，再即时复核并按设置等待最终复核。':'等待立即复核；查询原账号、原设备和原时段。'}});
     this.nudge();return record;
   }
@@ -128,7 +129,7 @@ class Reviews {
   }
   rebookGate(target) {
     const {job,account}=target,config=this.store.data.config,now=this.clock(),plan=reviewPlan(job);
-    if(this.closed||!config.enabled)throw new Error('调度已暂停，未执行补约');if(config.reviewRebookEnabled===false)throw new Error('首次复核后补约已关闭');
+    if(this.closed||!config.enabled)throw new Error('调度已暂停，未执行补约');if(config.reviewRebookEnabled===false||job.readOnlyReview)throw new Error('本条记录仅查询预约结果');
     if(now>=plan.start*1000)throw new Error('原使用时段已开始，未执行补约');if(now<(plan.end-target.rules.release.advanceDays*86400)*1000)throw new Error('原时段尚未开放，未执行补约');
     const current=this.store.data.accounts.find(a=>a.id===account.id);if(!current?.enabled||current.username!==account.username||current.revision!==account.revision)throw new Error('原账号配置已变化，未执行补约');
     if(!(config.equipments||[config.equipment]).some(e=>e.enabled!==false&&e.equipmentId===target.rules.equipmentId&&e.equipmentName===target.rules.equipmentName))throw new Error('原设备配置已变化，未执行补约');
@@ -152,12 +153,11 @@ class Reviews {
       const fresh=await this.bookingApi.preflightBooking(entry.page,request,options);
       if(fresh.alreadyExists){this.setRebooking(job,{state:'already_exists',outcome:'already_exists',finishedAt:this.clock(),reservationId:fresh.reservationId,message:'核对期间已有团队预约，未重复提交'});return entry;}
       onStep('review_rebook_empty','两次实时查询确认目标时段空闲');
-      const prepared=await this.bookingApi.prepareBooking(entry.page,request,{...options,preflight:fresh});
-      const result=prepared.alreadyExists?{status:'already_exists',reservationId:prepared.reservationId}:await this.bookingApi.commitBooking(entry.page,request,{...options,expectedUserId:fresh.userId,beforeSave:()=>{
+      const result=await require('./reservation.cjs').bookWithOpeningRetry(entry.page,request,{...options,preflight:fresh,expectedUserId:fresh.userId,onSaveRejected:error=>this.setRebooking(job,{state:'checking',submittedAt:undefined,message:error.message}),beforeSave:()=>{
         this.rebookGate(target);const retry=this.store.data.jobs[job.id].review.rebooking;
         if(retry.attemptId!==attemptId||retry.submittedAt!==undefined)throw new Error('本轮补约已经提交，禁止再次保存');
-        this.setRebooking(job,{state:'saving',submittedAt:this.clock()});onStep('review_rebook_submit','补约保存权限已消耗；原始保存时间保留');
-      }});
+        this.setRebooking(job,{state:'saving',submittedAt:this.clock()});onStep('review_rebook_submit','补约开始保存；原始保存时间保留');
+      }},this.bookingApi);
       this.setRebooking(job,{state:result.status==='created'?'confirmed':'already_exists',outcome:result.status,finishedAt:this.clock(),confirmedAt:result.confirmedAt,reservationId:result.reservationId,message:result.status==='created'?'补约保存后已读回记录，立即再次复核':'网站已有预约，立即再次复核'});onStep('review_rebook_finished','补约处理结束，开始即时复核');
     }catch(error){const retry=this.store.data.jobs[job.id].review.rebooking,diagnosticId=await captureFailure(this.root,job,'review-rebook',error,entry?.page||this.sessions.get(job.id)?.page).catch(()=>undefined);if(diagnosticId)this.store.job(job,{diagnosticId});this.setRebooking(job,{state:retry.submittedAt!==undefined?'uncertain':'not_submitted',finishedAt:this.clock(),message:safeError(error)});onStep('review_rebook_finished','补约未确认：'+safeError(error));}
     return entry;

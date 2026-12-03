@@ -22,19 +22,23 @@ test('confirmed opening uses one preparation and one save without consuming the 
     assert.deepEqual([opens,saves,f.record.retryCount],[1,1,1]);
   } finally { await f.worker.close(); }
 });
-test('opening denial stops form attempts and preserves the retry budget', async()=>{
+test('opening denials use their own five-second interval and preserve the normal retry budget', async()=>{
   for(const [limit,used] of [[0,0],[2,1],[20,0]]){
     const f=fixture(limit,used);
     let opens=0;
+    const waits=[];
+    f.worker.sessions.get('a').page.waitForTimeout=async ms=>waits.push(ms);
     const rejection=Object.assign(new Error('网站提示：此仪器创建预约的最早提前时间是 7天'),{code:'WEBSITE_NOT_OPEN',retryable:false});
+    const occupied=Object.assign(new Error('网站提示：占用'),{code:'WEBSITE_REJECTED'});
     f.worker.bookingApi={
-      prepareBooking:async()=>{opens++;throw rejection;},
+      prepareBooking:async()=>{opens++;throw opens<3?rejection:occupied;},
       commitBooking:async()=>assert.fail('unexpected save'),
       preflightBooking:async()=>assert.fail('unexpected recheck after a release refusal'),
     };
     try {
-      await assert.rejects(f.worker.commit(f.job,()=>{}), error=>error===rejection);
-      assert.equal(opens,1);
+      await assert.rejects(f.worker.commit(f.job,()=>{}), error=>error===occupied);
+      assert.equal(opens,3);
+      assert.deepEqual(waits,[5000,5000]);
       assert.equal(f.record.retryCount,used);
     } finally { await f.worker.close(); }
   }

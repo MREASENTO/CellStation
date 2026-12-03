@@ -3,7 +3,7 @@ const { DEFAULT_CAPTCHA_RETRIES } = require('./schedule-logic.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { automaticLogin } = require('./auto-login.cjs');
-const { openEquipment, warmSlot, preflightBooking, prepareBooking, commitBooking } = require('./reservation.cjs');
+const { openEquipment, warmSlot, preflightBooking, prepareBooking, commitBooking, bookWithOpeningRetry } = require('./reservation.cjs');
 const { rulesFor, catalogue, verifyTarget } = require('./equipment.cjs');
 const { captureFailure, safeError } = require('./support-files.cjs');
 const { ScheduledSessions, canRenewSession } = require('./scheduled-sessions.cjs');
@@ -80,7 +80,7 @@ class BrowserWorker {
   async commit(job, beforeSave, timing = {}) {
     let session = (this.sessions.get(job.id) || this.sessions.get(job.accountId));
     if (!session) throw new Error('账号浏览器会话已关闭，未保存');
-    const budget={remaining:1};let savePhase=false,healthy=false;
+    const budget={remaining:1};let savePhase=false,healthy=false,openingRetry=false;
     try {
       const request = { date: job.date, start: job.start, end: job.end };
       const action = {
@@ -89,27 +89,36 @@ class BrowserWorker {
           if (this.store.data.config.enabled===false) throw new Error('调度已暂停，保存未执行');
           timing.beforeAction?.();
         },
+        onOpeningRetry:()=>{openingRetry=true;timing.onOpeningRetry?.();},
+        onSaveRejected:error=>{timing.onSaveRejected?.(error);savePhase=false;},
       };
-      for(;;){try{
-      if(session.poolLease){
-        await this.scheduledSessions.validate(job,session);
-        const fresh=await this.bookingApi.preflightBooking(session.page,request,action);session.preflight=fresh;
-        job.onStep?.('scheduled_live_checked','重新读取本时段预约及网站时间');
-        if(fresh.alreadyExists){healthy=true;return{status:'already_exists',reservationId:fresh.reservationId};}
-      }else if(session.page.isClosed())throw new Error('账号浏览器会话已关闭，未保存');
-      let prepared;
-      action.beforeAction();
-      try { prepared = await this.bookingApi.prepareBooking(session.page, request, {...action, preflight:session.preflight}); }
-      catch (error) {
-        if (error.code !== 'WEBSITE_REJECTED') throw error;
-        // Reconcile a booking that appeared before the form opened, without saving.
-        const assessment = await this.bookingApi.preflightBooking(session.page, request, action);
-        if (assessment.alreadyExists) {healthy=true;return {status:'already_exists',reservationId:assessment.reservationId};}
-        throw error;
+      for (;;) {
+        try {
+          action.beforeAction();
+          if (session.poolLease) {
+            await this.scheduledSessions.validate(job,session);
+            session.preflight=await this.bookingApi.preflightBooking(session.page,request,action);
+            job.onStep?.('scheduled_live_checked','重新读取本时段预约与账号');
+            if (session.preflight.alreadyExists) {healthy=true;return {status:'already_exists',reservationId:session.preflight.reservationId};}
+          } else if (session.page.isClosed()) throw new Error('账号浏览器会话已关闭，未保存');
+          const result=await bookWithOpeningRetry(session.page,request,{
+            ...action, preflight:session.preflight,
+            beforeSave:async()=>{savePhase=true;await beforeSave?.();},
+          },this.bookingApi);
+          if (!['created','already_exists'].includes(result?.status)) throw new Error('网站未返回可确认的预约结果');
+          healthy=true;
+          return result;
+        } catch (error) {
+          if (openingRetry || savePhase || error.saveRejected) throw error;
+          if (error.code==='WEBSITE_REJECTED') {
+            const assessment=await this.bookingApi.preflightBooking(session.page,request,action);
+            if (assessment.alreadyExists) {healthy=true;return {status:'already_exists',reservationId:assessment.reservationId};}
+          }
+          if (!session.poolLease || (!canRenewSession(error)&&!this.scheduledSessions.isExpired(session)) || error.code==='LOGIN_IDENTITY_MISMATCH' || budget.remaining<=0) throw error;
+          session=await this.scheduledSessions.reconnect(job,session,budget);
+          await this.locate(job,session);
+        }
       }
-      if (prepared.alreadyExists) {healthy=true;return { status: 'already_exists', reservationId: prepared.reservationId };}
-      const result=await this.bookingApi.commitBooking(session.page, request, { ...action, beforeSave:async()=>{savePhase=true;await beforeSave?.();}, expectedUserId: session.preflight?.userId ?? prepared.userId });if(!['created','already_exists'].includes(result?.status))throw new Error('网站未返回可确认的预约结果');healthy=true;return result;
-      }catch(error){if(!session.poolLease||savePhase||(!canRenewSession(error)&&!this.scheduledSessions.isExpired(session))||error.code==='LOGIN_IDENTITY_MISMATCH'||budget.remaining<=0)throw error;session=await this.scheduledSessions.reconnect(job,session,budget);await this.locate(job,session);}}
     } catch (error) { await this.capture(job, 'commit', error, session.page); throw error; }
     finally { await this.releaseSession(job.accountId, job.id,healthy); }
   }

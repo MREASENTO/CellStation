@@ -3,6 +3,7 @@ const {randomUUID}=require('node:crypto');
 const {reviewPlan}=require('./reviews.cjs');
 const {recorder}=require('./timeline.cjs');
 const {safeError,captureFailure}=require('./support-files.cjs');
+const {bookWithOpeningRetry}=require('./reservation.cjs');
 const pendingStates=new Set(['checking','saving']);
 const eligibleStates=new Set(['failed','missed','needs_review']);
 function checkedReview(job,attempt,now,outcome,message){
@@ -77,11 +78,10 @@ function rebook(reviews,id,requestId,options={}){
    gate();
    const identity=require('./site-identity.cjs'),request={date:job.date,start:job.start,end:job.end},bookingOptions={rules:target.rules,onStep,now:reviews.clock,releaseAt,beforeAction:()=>gate(),onCalendar:snapshot=>reviews.onCalendar?.(job,snapshot),onIdentity:userId=>{if(entry.userId&&String(userId)!==entry.userId)throw new Error('登录身份已变化，未保存');return identity.recordIdentity(reviews.store,target.account.id,userId,target.account);},profileIds:()=>identity.knownIdentities(reviews.store).map(a=>a.profileId),teamMembers:()=>reviews.store.data.config.teamMembers||[],identitiesComplete:()=>identity.knownIdentities(reviews.store).length===reviews.store.data.accounts.length};
    const first=await reviews.bookingApi.preflightBooking(entry.page,request,bookingOptions);gate();
-   const prepared=first.alreadyExists?first:await reviews.bookingApi.prepareBooking(entry.page,request,{...bookingOptions,preflight:first});gate();
-   const booked=prepared.alreadyExists?{status:'already_exists',reservationId:prepared.reservationId}:await reviews.bookingApi.commitBooking(entry.page,request,{...bookingOptions,expectedUserId:first.userId,beforeSave:()=>{
+   const booked=first.alreadyExists?{status:'already_exists',reservationId:first.reservationId}:await bookWithOpeningRetry(entry.page,request,{...bookingOptions,preflight:first,expectedUserId:first.userId,onSaveRejected:error=>patch({state:'checking',submittedAt:undefined,message:error.message}),beforeSave:()=>{
     gate();if(needsPrecheck&&attempt.precheckOutcome!=='not_found')throw new Error('尚未完成预约结果核对，未重新提交');if(attempt.submittedAt!==undefined)throw new Error('本次手动请求已提交，请先核对结果');
-    patch({state:'saving',submittedAt:reviews.clock()});onStep('manual_rebook_submit','手动重新预约开始保存，本次请求不重复提交');
-   }});
+    patch({state:'saving',submittedAt:reviews.clock()});onStep('manual_rebook_submit','手动重新预约开始保存');
+   }},reviews.bookingApi);
    if(!['created','already_exists'].includes(booked?.status))throw new Error('网站未返回可确认的预约结果');
    const confirmedAt=booked.confirmedAt||reviews.clock(),status=booked.status==='created'?'success':'already_exists',message=status==='success'?'手动重新预约成功，已从网站读回确认':'网站已有本团队预约，未重复提交';
    patch({state:status,finishedAt:reviews.clock(),confirmedAt,reservationId:booked.reservationId,message});

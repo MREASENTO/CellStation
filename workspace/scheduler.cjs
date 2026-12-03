@@ -8,7 +8,9 @@ const PREWARM_WAIT = 'prewarm_wait';
 const retryable = error => /timeout|timed out|network|ERR_CONNECTION|ERR_NETWORK|ERR_INTERNET|ERR_NAME_NOT_RESOLVED|ECONNRESET|ETIMEDOUT|验证码|OCR|网络|超时/i.test(String(error?.message || error)) && !/占用|冲突|密码错误|账号.*锁定|无效|不匹配|尚未|暂停|超过|禁止.*重试|schema changed/i.test(String(error?.message || error));
 const RECOVERY_INTERVAL = 5 * 60000;
 const recoverable = error => error?.code==='AUTH_EXPIRED'||(/timeout|timed out|network|ERR_|ECONN|ETIMEDOUT|网络|超时|服务器|HTTP 5\d\d|登录未通过|登录准备已超过执行时间/i.test(String(error?.message || error)) && !/占用|冲突|密码错误|账号.*(锁定|禁用|不存在)|验证码\/OCR未通过|OCR 未返回|无效|不匹配|尚未|暂停|禁止.*重试|schema changed/i.test(String(error?.message || error)));
-const saveAttempted = job => Boolean(job?.savingAt || job?.timeline?.some(e => ['save_click','save_request'].includes(e.step)));
+const saveAttempted = job => Boolean(job?.savingAt || ['save_click','save_request'].includes(
+  job?.timeline?.findLast(e => ['save_click','save_request','scheduled_save_rejected'].includes(e.step))?.step
+));
 class Scheduler {
   constructor(store, worker, clock = Date.now) {
     this.store = store;
@@ -17,6 +19,7 @@ class Scheduler {
     this.busy = new Map();
     this.activeAccounts = new Map();
     this.prepared = new Map();
+    this.stopping = false;
     this.timer = null;
     this.snapshots = new Map();
     this.releaseTimers = new Map();
@@ -42,10 +45,12 @@ class Scheduler {
     return this.catchUpCache.jobs.filter(j=>j.releaseAt<=now&&Date.parse(`${j.date}T${j.start}:00+08:00`)>now);
   }
   start() {
+    this.stopping = false;
     this.timer = setInterval(() => { this.tick().catch(() => {}); }, 200);
     return this.tick();
   }
   async stop() {
+    this.stopping = true;
     clearInterval(this.timer);
     this.timer = null;
     for (const timer of this.releaseTimers.values()) clearTimeout(timer); this.releaseTimers.clear();
@@ -54,7 +59,7 @@ class Scheduler {
   }
   async tick() {
     const config = this.store.data.config;
-    if (!config.enabled) return;
+    if (this.stopping || !config.enabled) return;
     const now = this.clock();
     const normal=this.plan(2),late=config.catchUpEnabled===false?[]:this.catchUpPlan(now);
     const pending = new Map([...normal,...late].map(j => [j.id, j]));
@@ -249,27 +254,44 @@ class Scheduler {
   }
   async commit(job) {
     if (this.clock() < job.releaseAt) return;
+    let openingRetry = false;
+    const usageAt = Date.parse(`${job.date}T${job.start}:00+08:00`);
+    const deadline = () => openingRetry ? usageAt : this.deadline(job);
     try {
-      if (!this.store.data.config.enabled) return;
+      if (this.stopping || !this.store.data.config.enabled) return;
       if (!this.assignmentMatches(job)) { await this.discardPreparation(job); return; }
       if (this.clock() > this.deadline(job)) {
         this.store.job(job, { status: 'missed', recovery:this.finishedRecovery(job,'stopped'), message: '准备耗时过长，未补约' });
         return;
       }
-      job.onStep?.('release_reached', '已到本机计划时刻，开始核对网站开放时间');
+      job.onStep?.('release_reached', '已到计划开放时刻，开始预约');
       const checkTask = () => {
-        if (!this.store.data.config.enabled) throw new Error('调度已暂停，保存未执行');
+        if (this.stopping || !this.store.data.config.enabled) throw new Error('调度已暂停或退出，保存未执行');
         if(this.store.data.config.catchUpEnabled===false&&this.store.data.jobs[job.id]?.recovery?.origin==='catch-up'){const error=new Error('自动补尝试已关闭');error.code='CATCH_UP_DISABLED';throw error;}
         if (!this.assignmentMatches(job)) { const error = new Error('手动分配已修改，旧任务未保存'); error.code = 'ASSIGNMENT_CHANGED'; throw error; }
+        if (openingRetry && job.runtime?.account) {
+          const original = job.runtime.account;
+          const account = this.store.data.accounts.find(item=>item.id===original.id);
+          if (!account?.enabled || account.revision!==original.revision || account.username!==original.username) {
+            throw new Error('原账号配置已变化，停止预约重试');
+          }
+        }
         const savingAt = this.clock();
         if (savingAt < job.releaseAt) throw Object.assign(new Error('尚未到开放时刻'), { code: 'BOOKING_NOT_OPEN' });
-        if (savingAt > this.deadline(job)) throw new Error('已超过执行窗口');
+        if (savingAt >= deadline() || savingAt >= usageAt) throw new Error('已超过执行窗口');
         return savingAt;
       };
       const result = await this.worker.commit(job, () => {
         const savingAt = checkTask();
-        this.store.job(job, { status: 'saving', savingAt, delayMs: savingAt - job.releaseAt, message: '正在提交一次预约' });
-      }, { beforeAction:checkTask, deadline:this.deadline(job) });
+        this.store.job(job, { status: 'saving', savingAt, delayMs: savingAt - job.releaseAt, ...(openingRetry?{readOnlyReview:true}:{}), message: '正在提交预约' });
+      }, {
+        beforeAction:checkTask, deadline,
+        onOpeningRetry:()=>{openingRetry=true;},
+        onSaveRejected:error=>{
+          job.onStep?.('scheduled_save_rejected','已确认网站拒绝保存，且没有新增记录');
+          this.store.job(job,{status:'ready',savingAt:null,delayMs:null,message:error.message});
+        },
+      });
       const status = result.status === 'already_exists' ? 'already_exists' : 'success';
       const confirmedAt = result.confirmedAt || (result.verifiedAt ? Date.parse(result.verifiedAt) : this.clock());
       job.onStep?.('result_confirmed', status === 'success' ? '读回网站记录并核实成功' : '网站已有相同预约');
@@ -284,11 +306,11 @@ class Scheduler {
       }
       if(!uncertain&&error.code==='CATCH_UP_DISABLED'){this.store.job(job,{status:'skipped',recovery:{...this.store.data.jobs[job.id].recovery,state:'stopped',stopReason:'disabled'},message:'自动补尝试已关闭'});return;}
       if (!uncertain && !this.assignmentMatches(job)) { await this.discardPreparation(job); return; }
-      if (!uncertain && !this.store.data.config.enabled) { this.store.job(job, { status: 'queued', recovery:this.pausedRecovery(job), message: '调度已暂停，保存未执行' }); return; }
-      if (!uncertain&&error.code==='OWNERSHIP_UNCERTAIN'){this.store.job(job,{status:'needs_review',recovery:this.finishedRecovery(job,'stopped'),diagnosticId:error.diagnosticId,message:error.message});return;}
-      if (!uncertain && this.retry(job, error, 'commit')) return;
-      if (!uncertain && this.deferRecovery(job,error,'commit')) return;
-      this.store.job(job, { status: uncertain ? 'needs_review' : 'failed', recovery:this.finishedRecovery(job,'stopped'), diagnosticId: error.diagnosticId, message: uncertain ? `保存结果需复核，程序将立即查询并按设置间隔再查一次，不重复提交预约。${String(error.message).slice(0, 650)}` : String(error.message).slice(0, 800) });
+      if (!uncertain && (this.stopping || !this.store.data.config.enabled)) { this.store.job(job, { status: 'queued', recovery:this.pausedRecovery(job), message: '调度已暂停，保存未执行' }); return; }
+      if (!uncertain&&error.code==='OWNERSHIP_UNCERTAIN'){this.store.job(job,{status:'needs_review',...(openingRetry?{readOnlyReview:true}:{}),recovery:this.finishedRecovery(job,'stopped'),diagnosticId:error.diagnosticId,message:error.message});return;}
+      if (!uncertain && !openingRetry && this.retry(job, error, 'commit')) return;
+      if (!uncertain && !openingRetry && !error.saveRejected && this.deferRecovery(job,error,'commit')) return;
+      this.store.job(job, { status: uncertain ? 'needs_review' : 'failed', ...(uncertain&&openingRetry?{readOnlyReview:true}:{}), recovery:this.finishedRecovery(job,'stopped'), diagnosticId: error.diagnosticId, message: uncertain ? `保存结果需复核，程序将立即查询并按设置间隔再查一次，不重复提交预约。${String(error.message).slice(0, 650)}` : String(error.message).slice(0, 800) });
       this.store.event('error', `${job.date} ${job.start} · ${job.accountLabel} · ${uncertain ? '保存结果需复核，程序将立即查询' : '执行未完成'}`);
     } finally { this.prepared.delete(job.id); await this.worker.releaseSession?.(job.accountId, job.id); }
   }

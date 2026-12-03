@@ -8,7 +8,7 @@ const { EventEmitter } = require('node:events');
 const testRoot = path.resolve(__dirname, '../work/tests');
 fs.mkdirSync(testRoot, {recursive:true});
 process.env.CELLSTATION_DATA_ROOT = fs.mkdtempSync(path.join(testRoot, 'opening-'));
-const { preflightBooking, prepareBooking, commitBooking, selectSlot } = require('./reservation.cjs');
+const { preflightBooking, prepareBooking, commitBooking, selectSlot, bookWithOpeningRetry } = require('./reservation.cjs');
 const { BrowserWorker } = require('./browser-worker.cjs');
 
 const request = {date:'2026-12-10', start:'09:00', end:'09:30'};
@@ -22,13 +22,13 @@ const rules = {
 };
 
 class CalendarPage extends EventEmitter {
-  constructor({local=release, server=release, headers=true, age, rejectOpening=false} = {}) {
+  constructor({local=release, server=release, headers=true, age, openAlerts=[], saveAlerts=[], willConfirmSave=true} = {}) {
     super();
-    Object.assign(this,{local,server,headers,age,rejectOpening,opens:[],saves:[],reads:0,opened:false});
+    Object.assign(this,{local,server,headers,age,openAlerts,saveAlerts,willConfirmSave,opens:[],saves:[],reads:0,opened:false,saved:false});
     this.request = {get:async url=>{
       this.reads++;
       const initial = new URL(url).searchParams.get('start')==='0';
-      const components = this.saves.length && initial ?
+      const components = this.saved && initial ?
         [{id:19,dtStart:targetStart,dtEnd:targetEnd,content:'profile/index.17 cell'}] : [];
       return {
         ok:()=>true, url:()=>url,
@@ -55,8 +55,9 @@ class CalendarPage extends EventEmitter {
     if (selector==='.hour_components .block_hover:visible') {
       return {count:async()=>1, evaluate:async()=>true, dispatchEvent:async()=>{
         this.opens.push({local:this.local, server:this.server});
-        if (this.rejectOpening) {
-          this.emit('dialog',{message:()=> '此仪器创建预约的最早提前时间是 7天',dismiss:async()=>{}});
+        const alert = this.openAlerts.shift();
+        if (alert) {
+          this.emit('dialog',{type:()=> 'alert',message:()=>alert,dismiss:async()=>{}});
         } else this.opened=true;
       }};
     }
@@ -69,7 +70,12 @@ class CalendarPage extends EventEmitter {
         }),
         locator:name=>name==='input[name="save"]' ? {click:async()=>{
           this.saves.push({local:this.local, server:this.server});
-          this.emit('request',{method:()=> 'POST',response:async()=>({finished:async()=>{},status:()=>200})});
+          this.emit('request',{method:()=> 'POST',response:async()=>this.willConfirmSave?{
+            finished:async()=>null,status:()=>200,url:()=>this.url(),
+          }:null});
+          const alert = this.saveAlerts.shift();
+          if (alert) this.emit('dialog',{type:()=> 'alert',message:()=>alert,dismiss:async()=>{}});
+          else this.saved=true;
         }} : {waitFor:()=>this.opened ? Promise.resolve() : new Promise(()=>{}),fill:async()=>{}},
       };
       return form;
@@ -78,24 +84,24 @@ class CalendarPage extends EventEmitter {
   }
 }
 
-test('read-only prewarm waits for both clocks before opening a form and saving once', async()=>{
+test('prewarm stays read-only and the first attempt uses the calibrated clock at the exact opening', async()=>{
   const page = new CalendarPage({local:release-90000,server:release-93000});
   const preview = await preflightBooking(page,request,page.options({allowBeforeRelease:true}));
   assert.equal(page.opens.length,0);
-  page.local=release+721;
-  page.server=release-2279;
+  page.local=release;
+  page.server=release-3500;
   const steps=[];
   const prepared = await prepareBooking(page,request,page.options({
     preflight:preview,onStep:step=>steps.push(step),
   }));
-  assert.ok(steps.includes('server_release_wait'));
+  assert.ok(steps.includes('open_form'));
   assert.equal(page.opens.length,1);
-  assert.ok(page.opens[0].local>=release+5000 && page.opens[0].server>=release+5000);
+  assert.deepEqual(page.opens,[{local:release,server:release-3500}]);
   assert.equal(page.saves.length,0);
   const booked = await commitBooking(page,request,page.options({expectedUserId:prepared.userId}));
   assert.equal(booked.status,'created');
   assert.equal(page.saves.length,1);
-  assert.ok(page.saves[0].local>=release+5000 && page.saves[0].server>=release+5000);
+  assert.equal(page.saves[0].local,release);
 });
 
 test('even an explicit prewarm flag cannot open a form or save a future slot', async()=>{
@@ -107,44 +113,41 @@ test('even an explicit prewarm flag cannot open a form or save a future slot', a
   assert.deepEqual([page.reads,page.opens.length,page.saves.length],[0,0,0]);
 });
 
-test('missing or cached server time never authorizes the opening click', async()=>{
+test('missing or cached website Date headers have no effect on the opening clock', async()=>{
   for (const response of [{headers:false},{age:'30'}]) {
-    const page=new CalendarPage({local:release+10000,server:release+10000,...response});
-    await assert.rejects(prepareBooking(page,request,page.options()),error=>error.code==='BOOKING_CLOCK_UNCONFIRMED');
-    assert.equal(page.opens.length,0);
-    assert.equal(page.saves.length,0);
-    assert.ok(page.reads<=21);
+    const page=new CalendarPage({server:release-10000,...response});
+    await prepareBooking(page,request,page.options());
+    assert.equal(page.opens[0].local,release);
+    assert.equal(page.opens.length,1);
   }
 });
 
-test('save still requires fresh server confirmation and a valid clock after the state hook', async()=>{
+test('the calibrated clock is checked again after the save-state hook', async()=>{
   const page = new CalendarPage({local:release+7000,server:release+7000});
   await prepareBooking(page,request,page.options());
-  page.server=release+4000;
-  let saving=0;
-  await assert.rejects(commitBooking(page,request,page.options({beforeSave:()=>{saving++;}})),
-    error=>error.code==='BOOKING_CLOCK_UNCONFIRMED');
-  assert.equal(saving,0);
-  page.server=release+7000;
-  await assert.rejects(commitBooking(page,request,page.options({beforeSave:()=>{page.local=release+4999;}})),
+  await assert.rejects(commitBooking(page,request,page.options({beforeSave:()=>{page.local=release-1;}})),
     error=>error.code==='BOOKING_NOT_OPEN');
   assert.equal(page.saves.length,0);
 });
 
-test('opening obeys a later recorded release and a cancellation during read-only waiting', async()=>{
+test('opening and saving obey a later recorded release and a cancellation during the retry interval', async()=>{
   const savedRelease = release+10000;
   const page = new CalendarPage({local:release+7000,server:release+7000});
+  await assert.rejects(prepareBooking(page,request,page.options({releaseAt:savedRelease})),error=>error.code==='BOOKING_NOT_OPEN');
+  await assert.rejects(commitBooking(page,request,page.options({releaseAt:savedRelease})),error=>error.code==='BOOKING_NOT_OPEN');
+  page.local=savedRelease;
   await prepareBooking(page,request,page.options({releaseAt:savedRelease}));
-  assert.ok(page.opens[0].local>=savedRelease+5000 && page.opens[0].server>=savedRelease+5000);
-  const waiting = new CalendarPage();
-  await assert.rejects(prepareBooking(waiting,request,waiting.options({
+  assert.equal(page.opens[0].local,savedRelease);
+  const waiting = new CalendarPage({openAlerts:['超出时间']});
+  await assert.rejects(bookWithOpeningRetry(waiting,request,waiting.options({
     beforeAction:()=>{ if(waiting.local>release)throw new Error('模拟暂停'); },
   })),/模拟暂停/);
-  assert.equal(waiting.opens.length,0);
+  assert.equal(waiting.opens.length,1);
+  assert.equal(waiting.saves.length,0);
 });
 
-test('a website opening rejection stops the scheduled worker without probing it again', async()=>{
-  const page = new CalendarPage({local:release+8000,server:release+8000,rejectOpening:true});
+test('the scheduled worker retries only time rejections at five-second intervals through to a single success', async()=>{
+  const page = new CalendarPage({server:release-12000,openAlerts:['此仪器创建预约的最早提前时间是 7天;', '超出时间']});
   const job = {...request,id:'mock-opening',accountId:'mock-account',releaseAt:release,
     equipment:{equipmentId:37,equipmentName:'模拟设备',bookingSchedule:null}};
   const worker = {
@@ -157,8 +160,40 @@ test('a website opening rejection stops the scheduled worker without probing it 
       commitBooking:(p,r,o)=>commitBooking(p,r,{...o,rules}),
     },
   };
-  await assert.rejects(BrowserWorker.prototype.commit.call(worker,job,()=>assert.fail('unexpected save')),
-    error=>error.code==='WEBSITE_NOT_OPEN');
+  let beforeSaves=0,waits=0;
+  const result=await BrowserWorker.prototype.commit.call(worker,job,()=>{beforeSaves++;},{onOpeningRetry:()=>{waits++;}});
+  assert.equal(result.status,'created');
+  assert.deepEqual(page.opens.map(action=>action.local-release),[0,5000,10000]);
+  assert.equal(waits,2);
+  assert.equal(beforeSaves,1);
+  assert.equal(page.saves.length,1);
+});
+
+test('an occupied or expired opening response ends the five-second sequence', async()=>{
+  for (const reason of ['目标时段已被占用','该时段已过期']) {
+    const page=new CalendarPage({openAlerts:['提前7天才能预约',reason]});
+    await assert.rejects(bookWithOpeningRetry(page,request,page.options()),error=>
+      error.code==='WEBSITE_REJECTED' && error.websiteAlert===reason && error.openingRetryStopped);
+    assert.deepEqual(page.opens.map(action=>action.local-release),[0,5000]);
+    assert.equal(page.saves.length,0);
+  }
+});
+
+test('a confirmed save rejection repeats only after proving the calendar still has no reservation', async()=>{
+  const page=new CalendarPage({saveAlerts:['此仪器创建预约的最早提前时间是 7天']});
+  let rejected=0;
+  const result=await bookWithOpeningRetry(page,request,page.options({
+    onSaveRejected:error=>{assert.equal(error.code,'WEBSITE_NOT_OPEN');rejected++;},
+  }));
+  assert.equal(result.status,'created');
+  assert.equal(rejected,1);
+  assert.equal(page.saves.length,2);
+  assert.ok(page.saves[1].local-page.saves[0].local>=5000);
+});
+
+test('a timing alert with an unconfirmed save response does not authorize repeating the POST', async()=>{
+  const page=new CalendarPage({saveAlerts:['超出时间'],willConfirmSave:false});
+  await assert.rejects(bookWithOpeningRetry(page,request,page.options()),/保存结果未确认/);
   assert.equal(page.opens.length,1);
-  assert.equal(page.saves.length,0);
+  assert.equal(page.saves.length,1);
 });
