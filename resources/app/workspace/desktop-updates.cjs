@@ -6,7 +6,7 @@ const {AppUpdater,CURRENT_VERSION}=require('./app-updater.cjs');
 const RESTART_BUFFER = 4 * 60000;
 const FINISHED = new Set(['success','already_exists','failed','needs_review','missed','skipped']);
 
-function canInstallUpdate(manager, now=Date.now()) {
+function canInstallUpdate(manager, now=manager?.clock?.() ?? Date.now()) {
   if (!manager || manager.isStarting?.() || manager.hasPendingLocalWork?.() ||
       manager.autoActivation?.imminent(RESTART_BUFFER) || manager.scheduler.busy.size || manager.scheduler.prepared.size ||
       manager.operations.checkPromise || manager.operations.retentionPromise ||

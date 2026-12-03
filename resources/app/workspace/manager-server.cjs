@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const { screenshotAvailable, readScreenshot } = require('./retention.cjs');
 const { diagnosticDirectory } = require('./support-files.cjs');
 const { Operations } = require('./operations.cjs');
+const { BookingClock } = require('./booking-clock.cjs');
 const { ManagerStore } = require('./manager-store.cjs');
 const { Scheduler } = require('./scheduler.cjs');
 const { WINDOWS, windowsFor, validateSchedules, generateJobs, shanghaiDate, addDays } = require('./schedule-logic.cjs');
@@ -23,7 +24,8 @@ async function body(req) {
   return JSON.parse(text || '{}');
 }
 async function createManager(options = {}) {
-  const clock = options.clock || Date.now;
+  let bookingClock;
+  const clock = options.clock || (() => bookingClock?.now() ?? Date.now());
   const csrf = crypto.randomBytes(32).toString('hex');
   let store;
   let scheduler;
@@ -97,7 +99,7 @@ async function createManager(options = {}) {
             id: historyJobId,
             job: Object.hasOwn(store.data.jobs, historyJobId) ? store.data.jobs[historyJobId] : null,
           } : undefined;
-          return send(200, { application: 'cellstation-manager', desktop: Boolean(options.desktop), pendingStart, desktopSettings: options.desktopIntegration?.status() || null, operations: operations?.publicState(), siteAppointments:siteAppointments?.publicState(), autoActivation:autoActivation?.publicState(), wechat: wechat?.publicState(), updates: options.updater?.publicState(), csrfToken: csrf, serverTime: clock(), config: store.data.config, accounts: store.accounts(), windows: WINDOWS, plan, jobs, historySelection, scheduledSessions:worker.sessionState?.()||null, rebookingBatch:reviews.batchState?.()||null, rebookingCounts:reviews.batchCounts?.()||{}, events: store.data.events, bindings: store.data.bindings, assignmentRevision: store.data.assignmentRevision, version: '3.0.1' });
+          return send(200, { application: 'cellstation-manager', desktop: Boolean(options.desktop), pendingStart, desktopSettings: options.desktopIntegration?.status() || null, operations: operations?.publicState(), siteAppointments:siteAppointments?.publicState(), autoActivation:autoActivation?.publicState(), wechat: wechat?.publicState(), updates: options.updater?.publicState(), csrfToken: csrf, serverTime: clock(), config: store.data.config, accounts: store.accounts(), windows: WINDOWS, plan, jobs, historySelection, scheduledSessions:worker.sessionState?.()||null, rebookingBatch:reviews.batchState?.()||null, rebookingCounts:reviews.batchCounts?.()||{}, events: store.data.events, bindings: store.data.bindings, assignmentRevision: store.data.assignmentRevision, version: '3.1.0' });
         }
         if (req.method === 'PUT' && url.pathname === '/api/wechat') return send(200, await wechat.update(await body(req)));
         if (req.method === 'POST' && url.pathname === '/api/wechat/test') { await body(req); return send(200, await wechat.test()); }
@@ -287,6 +289,10 @@ async function createManager(options = {}) {
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(options.port ?? 8765, '127.0.0.1', resolve); });
   try {
     store = new ManagerStore(options.directory || path.join(ROOT, 'work', 'manager'), options.vault);
+    if (!options.clock && options.runScheduler !== false && process.env.CELLSTATION_DISABLE_TIME_SYNC !== '1') {
+      bookingClock = new BookingClock(path.join(path.dirname(store.file), 'booking-clock.json'));
+      await bookingClock.syncIfDue();
+    }
     if (options.pauseOnStart) store.setEnabled(false, clock());
     wechat = new (require('./wechat-notifications.cjs').WechatNotifications)(path.dirname(store.file), store.vault, options.notificationFetch);
     store.onJob = job => { if(!reviews){startupNotifications.set(job.id,job);return;}const current=reviews.observe?.(job)||job;try { options.onJob?.(current); } finally { wechat.enqueue(current); } };
@@ -312,11 +318,12 @@ async function createManager(options = {}) {
     if (options.runScheduler !== false) await scheduler.start();
     if (options.runScheduler !== false) siteAppointments.startDaily?.();
     if(options.runScheduler!==false)autoActivation.startTimer();
-  } catch (error) { server.close(); throw error; }
-  application = { server, store, scheduler, worker, operations, reviews, siteAppointments, wechat, autoActivation, startScheduling:change=>changeScheduling(true,change),pauseScheduling:()=>changeScheduling(false),isStarting:()=>Boolean(startingPromise),allowAutomaticStart:()=>{startupReady=true;autoActivation.tick().catch(()=>{});},controlRevision: () => controlRevision, setStartupPending: value => { pendingStart = Boolean(value); }, cancelPendingStart: () => { controlRevision++; pendingStart = false;autoActivation.invalidate(); }, url: `http://127.0.0.1:${server.address().port}`,
+    bookingClock?.start();
+  } catch (error) { bookingClock?.close(); server.close(); throw error; }
+  application = { server, store, scheduler, worker, operations, reviews, siteAppointments, wechat, autoActivation, clock, startScheduling:change=>changeScheduling(true,change),pauseScheduling:()=>changeScheduling(false),isStarting:()=>Boolean(startingPromise),allowAutomaticStart:()=>{startupReady=true;autoActivation.tick().catch(()=>{});},controlRevision: () => controlRevision, setStartupPending: value => { pendingStart = Boolean(value); }, cancelPendingStart: () => { controlRevision++; pendingStart = false;autoActivation.invalidate(); }, url: `http://127.0.0.1:${server.address().port}`,
     prepareToExit: () => { exiting = true; startupReady = false; },
     hasPendingLocalWork: () => shuttingDown || exiting || pendingStart || equipmentTesting || apiWrites>0 || loginTests.size>0,
-    close: async () => { if (shuttingDown) return; shuttingDown = true; controlRevision++; const notificationClosing=wechat.close(); operations.cancel();const autoClosing=autoActivation?.close(); clearInterval(scheduler.timer); await siteAppointments?.close(); await reviews?.close(); await scheduler.stop();await autoClosing;await startingPromise?.catch(()=>{}); await operations.checkPromise?.catch(() => {}); await operations.retentionPromise?.catch(() => {}); await notificationClosing; await new Promise(resolve => server.close(resolve)); },
+    close: async () => { if (shuttingDown) return; shuttingDown = true; bookingClock?.close(); controlRevision++; const notificationClosing=wechat.close(); operations.cancel();const autoClosing=autoActivation?.close(); clearInterval(scheduler.timer); await siteAppointments?.close(); await reviews?.close(); await scheduler.stop();await autoClosing;await startingPromise?.catch(()=>{}); await operations.checkPromise?.catch(() => {}); await operations.retentionPromise?.catch(() => {}); await notificationClosing; await new Promise(resolve => server.close(resolve)); },
   };
   return application;
 }
