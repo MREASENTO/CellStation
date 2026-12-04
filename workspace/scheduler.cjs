@@ -310,7 +310,18 @@ class Scheduler {
       if (!uncertain&&error.code==='OWNERSHIP_UNCERTAIN'){this.store.job(job,{status:'needs_review',...(openingRetry?{readOnlyReview:true}:{}),recovery:this.finishedRecovery(job,'stopped'),diagnosticId:error.diagnosticId,message:error.message});return;}
       if (!uncertain && !openingRetry && this.retry(job, error, 'commit')) return;
       if (!uncertain && !openingRetry && !error.saveRejected && this.deferRecovery(job,error,'commit')) return;
-      this.store.job(job, { status: uncertain ? 'needs_review' : 'failed', ...(uncertain&&openingRetry?{readOnlyReview:true}:{}), recovery:this.finishedRecovery(job,'stopped'), diagnosticId: error.diagnosticId, message: uncertain ? `保存结果需复核，程序将立即查询并按设置间隔再查一次，不重复提交预约。${String(error.message).slice(0, 650)}` : String(error.message).slice(0, 800) });
+      const bookingServerConnectionFailed = error.code === 'BOOKING_SERVER_CONNECTION_FAILED';
+      const rebookingEnabled = bookingServerConnectionFailed && this.store.data.config.reviewRebookEnabled !== false;
+      const reviewMessage = rebookingEnabled
+        ? '保存结果需复核，程序将核对原时段，确认空闲后按设置补约一次。'
+        : '保存结果需复核，程序将立即查询并按设置间隔再查一次，不重复提交预约。';
+      this.store.job(job, {
+        status: uncertain ? 'needs_review' : 'failed',
+        ...(uncertain && openingRetry ? { readOnlyReview: !bookingServerConnectionFailed } : {}),
+        recovery: this.finishedRecovery(job, 'stopped'),
+        diagnosticId: error.diagnosticId,
+        message: uncertain ? reviewMessage + String(error.message).slice(0, 650) : String(error.message).slice(0, 800),
+      });
       this.store.event('error', `${job.date} ${job.start} · ${job.accountLabel} · ${uncertain ? '保存结果需复核，程序将立即查询' : '执行未完成'}`);
     } finally { this.prepared.delete(job.id); await this.worker.releaseSession?.(job.accountId, job.id); }
   }

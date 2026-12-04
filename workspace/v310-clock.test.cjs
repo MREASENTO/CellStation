@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { BookingClock } = require('./booking-clock.cjs');
 const { Scheduler } = require('./scheduler.cjs');
+const { Reviews } = require('./reviews.cjs');
 
 const midnight = Date.parse('2026-12-04T00:00:00+08:00');
 const root = path.resolve(__dirname, '..', 'work', 'tests');
@@ -85,4 +86,34 @@ test('a late error during the opening retry sequence ends the scheduled job with
   await scheduler.commit(job);
   assert.equal(record.status, 'failed');
   assert.equal(record.message, 'network timeout');
+});
+
+test('the scheduled review honors the rebooking setting for an explicit connection failure after opening retry', async () => {
+  const releaseAt = Date.parse('2026-12-04T17:00:00+08:00');
+  const job = {id:'slot', date:'2026-12-11', start:'16:30', end:'17:00', releaseAt};
+  const connectionFailure = Object.assign(new Error('连接预约服务器失败，请稍后再试'), {code:'BOOKING_SERVER_CONNECTION_FAILED'});
+  const unconfirmed = new Error('保存结果未确认，页面提示：预约等待');
+  for (const [error, enabled, protocol] of [[connectionFailure, true, 3], [connectionFailure, false, 2], [unconfirmed, true, 2]]) {
+    const record = {...job};
+    const store = {
+      data: {config:{enabled:true, graceSeconds:60, reviewRebookEnabled:enabled}, jobs:{slot:record}},
+      job: (_job, change) => Object.assign(record, change),
+      event: () => {},
+    };
+    const clock = () => releaseAt + 7500;
+    const worker = {commit: async (_job, beforeSave, timing) => {
+      timing.onOpeningRetry();
+      await beforeSave();
+      assert.equal(record.readOnlyReview, true);
+      throw error;
+    }};
+    const scheduler = new Scheduler(store, worker, clock);
+    scheduler.assignmentMatches = () => true;
+    await scheduler.commit(job);
+    assert.equal(record.status, 'needs_review');
+    assert.equal(record.savingAt, clock());
+    assert.equal(record.readOnlyReview, error === unconfirmed);
+    Reviews.prototype.observe.call({store, clock, nudge() {}}, record);
+    assert.equal(record.review.protocol, protocol);
+  }
 });

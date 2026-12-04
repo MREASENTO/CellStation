@@ -22,9 +22,9 @@ const rules = {
 };
 
 class CalendarPage extends EventEmitter {
-  constructor({local=release, server=release, headers=true, age, openAlerts=[], saveAlerts=[], willConfirmSave=true} = {}) {
+  constructor({local=release, server=release, headers=true, age, openAlerts=[], saveAlerts=[], waitingText='', willConfirmSave=true} = {}) {
     super();
-    Object.assign(this,{local,server,headers,age,openAlerts,saveAlerts,willConfirmSave,opens:[],saves:[],reads:0,opened:false,saved:false});
+    Object.assign(this,{local,server,headers,age,openAlerts,saveAlerts,waitingText,willConfirmSave,opens:[],saves:[],reads:0,opened:false,saved:false});
     this.request = {get:async url=>{
       this.reads++;
       const initial = new URL(url).searchParams.get('start')==='0';
@@ -75,10 +75,18 @@ class CalendarPage extends EventEmitter {
           }:null});
           const alert = this.saveAlerts.shift();
           if (alert) this.emit('dialog',{type:()=> 'alert',message:()=>alert,dismiss:async()=>{}});
-          else this.saved=true;
+          else if (!this.waitingText) this.saved=true;
         }} : {waitFor:()=>this.opened ? Promise.resolve() : new Promise(()=>{}),fill:async()=>{}},
       };
       return form;
+    }
+    if (selector==='.dialog_block:visible') {
+      const text = visible => ({first:()=>({isVisible:async()=>visible})});
+      const frame = {contentFrame:()=>({getByText:pattern=>text(pattern.test(this.waitingText))})};
+      return {
+        filter:()=>({getByText:()=>text(false), locator:()=>({all:async()=>this.waitingText ? [frame] : []})}),
+        innerText:async()=>this.waitingText ? '预约等待' : '',
+      };
     }
     return {};
   }
@@ -196,4 +204,22 @@ test('a timing alert with an unconfirmed save response does not authorize repeat
   await assert.rejects(bookWithOpeningRetry(page,request,page.options()),/保存结果未确认/);
   assert.equal(page.opens.length,1);
   assert.equal(page.saves.length,1);
+});
+
+test('a reservation server failure in the waiting frame ends the opening retry and reports the actual error', async()=>{
+  const page = new CalendarPage({openAlerts:['提前7天才能预约'], waitingText:'连接预约服务器失败, 请稍后再试!'});
+  const siteMessages = [];
+  await assert.rejects(bookWithOpeningRetry(page, request, page.options({
+    onStep: (step, message) => { if (step === 'website_alert') siteMessages.push(message); },
+  })), error => error.code === 'BOOKING_SERVER_CONNECTION_FAILED' && error.openingRetryStopped);
+  assert.deepEqual(page.opens.map(action => action.local-release), [0, 5000]);
+  assert.equal(page.saves.length, 1);
+  assert.match(siteMessages.at(-1), /连接预约服务器失败/);
+});
+
+test('a waiting frame without an explicit connection failure leaves a save unconfirmed', async()=>{
+  const page = new CalendarPage({openAlerts:['提前7天才能预约'], waitingText:'正在等待预约服务器'});
+  await assert.rejects(bookWithOpeningRetry(page, request, page.options()), error =>
+    error.code === undefined && /保存结果未确认.*预约等待/.test(error.message));
+  assert.equal(page.saves.length, 1);
 });

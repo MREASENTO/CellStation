@@ -37,6 +37,17 @@ function websiteRejection(message, saveRejected = false) {
   return error;
 }
 
+async function hasBookingServerConnectionFailure(page, dialogs) {
+  const message = /^连接预约服务器失败\s*[,，]\s*请稍后再试\s*[!！。]?$/;
+  const waiting = dialogs.filter({ has: page.getByText('预约等待', { exact: true }) });
+  if (await waiting.getByText(message).first().isVisible()) return true;
+  // The waiting dialog can render the reservation service result in an iframe.
+  for (const frame of await waiting.locator('iframe:visible').all()) {
+    if (await frame.contentFrame().getByText(message).first().isVisible().catch(() => false)) return true;
+  }
+  return false;
+}
+
 async function retryAtOpening(page, options, attempt) {
   let retrying = false;
   for (;;) {
@@ -206,7 +217,16 @@ async function commitBooking(page, request, options = {}) {
       if (i < waits.length) await page.waitForTimeout(waits[i]);
     }
     if (!match) {
-      const errors = websiteAlert || await page.locator('.dialog_block:visible').innerText({ timeout: 2000 }).catch(() => '未收到可验证的保存结果');
+      const dialogs = page.locator('.dialog_block:visible');
+      if (!websiteAlert && await hasBookingServerConnectionFailure(page, dialogs).catch(() => false)) {
+        const reason = '连接预约服务器失败，请稍后再试';
+        const error = Object.assign(new Error(`网站提示：${reason}`), {
+          code: 'BOOKING_SERVER_CONNECTION_FAILED', retryable: false, websiteAlert: reason,
+        });
+        options.onStep?.('website_alert', error.message);
+        throw error;
+      }
+      const errors = websiteAlert || await dialogs.innerText({ timeout: 2000 }).catch(() => '未收到可验证的保存结果');
       const error = new Error(`保存结果未确认，禁止自动重试。页面提示：${errors.slice(-1000)}`); error.websiteAlert = websiteAlert || undefined; throw error;
     }
     if (!match.content.includes(plan.remark)) throw new Error('预约已存在但备注未确认，禁止重复保存，请人工核查');
