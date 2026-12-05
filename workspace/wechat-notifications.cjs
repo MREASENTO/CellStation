@@ -21,7 +21,17 @@ function wait(ms,signal){return new Promise((resolve,reject)=>{if(signal.aborted
 const reviewTime = value => Number.isFinite(value)?new Date(value+8*3600000).toISOString().slice(0,23).replace('T',' '):'未记录';
 function reviewNotice(job) {
   const review=job.review;
-  if(job.status!=='needs_review'||!(review?.protocol>=2))return {key:job.id+'|'+job.status,kind:'ordinary'};
+  const attempt = job.reassignedAt != null ? `|${job.accountAssignmentRevision}|${job.accountId}` : '';
+  const ordinaryKey = `${job.id}|${job.status}${attempt}`;
+  if (['checking', 'saving'].includes(job.manualRebooking?.state)) return null;
+  if (job.status === 'failed') {
+    if (job.recovery?.state === 'waiting') {
+      return { key: ordinaryKey+'|recovery', kind:'ordinary', title:'CellStation · 本次预约失败，将自动重试' };
+    }
+    const final = review?.outcome === 'not_booked' || job.recovery?.state === 'stopped';
+    return { key: ordinaryKey+(final?'|final':''), kind:'ordinary', title:'CellStation · 预约失败' };
+  }
+  if(job.status!=='needs_review'||!(review?.protocol>=2))return {key:ordinaryKey,kind:'ordinary'};
   const key=`${job.id}|needs_review|${review.cycleId||'review-v2'}|${review.notice}`;
   if(review.state==='waiting'&&review.stage==='delayed'&&review.notice==='retry_scheduled')return {
     key,kind:'retry_scheduled',title:review.protocol===3?'CellStation · 补约后复核未确认，已安排最终复核':'CellStation · 首次复核未确认，已安排重查',
@@ -30,10 +40,10 @@ function reviewNotice(job) {
     instructions:[`再次复核时间：${reviewTime(review.nextAt)}（北京时间）`,`当前复核等待：${review.intervalSeconds??review.intervalMinutes*60}秒`,review.protocol===3?'调度运行时将进行最终复核；仍未确认会另发【请自主复核】提醒，后续不会再次自动补约。':'调度运行时程序将再次查询；如果再次复核仍未确认，会另发【请自主复核】提醒。不会重复提交预约。']
   };
   if(review.state==='failed'&&review.manualRequired&&review.notice==='manual_required')return {
-    key,kind:'manual_required',title:review.protocol===3?'【请自主复核】CellStation · 最终复核仍未确认':'【请自主复核】CellStation · 两轮复核仍未确认',
+    key,kind:'manual_required',title:'【请自主复核】CellStation · 无法确认预约结果',
     banner:'【需要你亲自处理：请自主复核】',
-    summary:review.protocol===3?'补约处理及最终复核仍未确认，已停止自动处理。请打开原账号网页自主复核。':'两轮复核仍未确认，已停止自动复核。请你打开原账号网页自主复核；请勿直接重复预约。',
-    instructions:['请你现在打开本机CellStation → 执行记录 →“打开网页核对”，亲自登录原账号自主复核。','程序已停止自动复核；确认网站记录前，请勿直接重复预约。',`首次复核时间：${reviewTime(review.firstCheckedAt)}`,...(review.protocol===3?[`补约处理时间：${reviewTime(review.rebooking?.finishedAt)}`,`补约后即时复核：${reviewTime(review.postRebookCheckedAt)}`]:[]),`再次复核时间：${reviewTime(review.delayedCheckedAt)}`]
+    summary:review.message,
+    instructions:['请打开本机 CellStation → 执行记录 → 打开网页核对。','程序已停止自动复核。请先查看网站预约记录，再决定是否重新预约。',`首次复核时间：${reviewTime(review.firstCheckedAt)}`,...(review.protocol===3?[`补约处理时间：${reviewTime(review.rebooking?.finishedAt)}`,`补约后即时复核：${reviewTime(review.postRebookCheckedAt)}`]:[]),`再次复核时间：${reviewTime(review.delayedCheckedAt)}`]
   };
   return null;
 }
@@ -62,8 +72,10 @@ class WechatNotifications {
     const key=notice.key;
     if(this.data.sent.includes(key)||this.pending.has(key))return;
     this.pending.add(key);
-    const good=GOOD.has(job.status), title=notice.title||`CellStation · ${good?'预约成功':job.status==='needs_review'?'请及时核对':'预约未完成'}`;
-    const message=[notice.banner,`目标日期：${job.date}`,`时间：${job.start}–${job.end}`,`设备：${job.equipment?.equipmentName||'设备'}`,`使用人：${job.accountOwner||job.accountLabel||'未备注'}`,`结果：${notice.kind==='ordinary'?job.message||job.status:job.review.message}`,job.verifiedAt?`网站确认：${job.verifiedAt}`:'',...(notice.instructions||[]),!good&&notice.kind==='ordinary'?'请打开本机CellStation查看执行记录及失败截图。':''].filter(Boolean).join('\n'),destination={...this.data};
+    const good=GOOD.has(job.status), title=notice.title||`CellStation · ${good?'预约成功':job.status==='needs_review'?'预约结果待核对':'已错过预约'}`;
+    const result = notice.kind==='ordinary' ? job.message || job.status : job.review.message;
+    const originalReason=job.originalFailureMessage||(job.status==='needs_review'?job.message:'');
+    const message=[notice.banner,`目标日期：${job.date}`,`时间：${job.start}–${job.end}`,`设备：${job.equipment?.equipmentName||'设备'}`,`使用人：${job.accountOwner||job.accountLabel||'未备注'}`,`结果：${result}`,originalReason&&originalReason!==result?`首次尝试：${originalReason}`:'',job.verifiedAt?`网站确认：${job.verifiedAt}`:'',...(notice.instructions||[]),!good&&notice.kind==='ordinary'?'请打开本机 CellStation 查看执行记录。':''].filter(Boolean).join('\n'),destination={...this.data};
     const eligible=()=>this.data.enabled&&(good?this.data.success:this.data.failure);
     this.queue=this.queue.then(async()=>{try{const sent=await this.send(title,message,destination,eligible);if(!sent)return;this.data.sent.push(key);this.data.sent=this.data.sent.slice(-2000);this.data.lastSentAt=new Date().toISOString();this.error='';this.persist();}catch(error){if(!this.closed)this.error='微信推送失败：'+error.message+'；预约结果已保留在本机。';}finally{this.pending.delete(key);}});
   }

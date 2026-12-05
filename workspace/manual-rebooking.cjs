@@ -33,8 +33,15 @@ function rebook(reviews,id,requestId,options={}){
  const current=reviews.store.data.jobs[id];
  if(reviews.pending.has(id))return reviews.manualRequests.get(id)===requestId?reviews.pending.get(id):Promise.reject(new Error('该记录正在处理，请等待当前操作完成'));
  if([current.manualRebooking,...(current.manualRebookingHistory||[])].some(a=>a?.requestId===requestId))return Promise.resolve(result(current));
+ const checkAssignment=()=>{
+  const job=reviews.store.data.jobs[id];
+  if(reviews.clock()<Date.parse(`${job.date}T${job.start}:00+08:00`)&&reviews.store.replacementAssignment(job)){
+   throw new Error(reviews.store.data.config.enabled?'此时段已更换账号，调度将按新分配核对并处理。':'此时段已更换账号，启动调度后将按新分配处理。');
+  }
+ };
  reviews.manualRequests.set(id,requestId);
  return reviews.run(id,async()=>{
+  checkAssignment();
   const target=reviews.target(id),job=target.job;
   if(!eligibleStates.has(job.status))throw new Error('仅失败、已错过或需核对的记录可重新预约');
   const plan=reviewPlan(job);
@@ -50,6 +57,7 @@ function rebook(reviews,id,requestId,options={}){
    if(!account||account.username!==target.account.username||account.revision!==target.account.revision)throw new Error('原账号配置已变化，请重新操作');
    if(checkTime&&now>=plan.start*1000)throw new Error('原使用时段已开始，无法重新预约');
    if(checkTime&&now<releaseAt)throw Object.assign(new Error(waiting.message),{code:'BOOKING_NOT_OPEN'});
+   if(checkTime)checkAssignment();
    if(!reviews.canRun({...job,accountId:target.account.id}))throw new Error('原账号正在执行其他预约，请稍后重试');
    if(!eligibleStates.has(live?.status)||live.manualRebooking?.requestId!==requestId)throw new Error('预约状态已变化，请刷新记录');
   };

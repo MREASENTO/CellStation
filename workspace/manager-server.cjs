@@ -9,7 +9,7 @@ const { Operations } = require('./operations.cjs');
 const { BookingClock } = require('./booking-clock.cjs');
 const { ManagerStore } = require('./manager-store.cjs');
 const { Scheduler } = require('./scheduler.cjs');
-const { WINDOWS, windowsFor, validateSchedules, generateJobs, shanghaiDate, addDays } = require('./schedule-logic.cjs');
+const { WINDOWS, validateSchedules, generateJobs, shanghaiDate, addDays } = require('./schedule-logic.cjs');
 const { root: ROOT } = require('./runtime-paths.cjs');
 const PUBLIC = path.join(__dirname, 'manager-ui');
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -99,7 +99,7 @@ async function createManager(options = {}) {
             id: historyJobId,
             job: Object.hasOwn(store.data.jobs, historyJobId) ? store.data.jobs[historyJobId] : null,
           } : undefined;
-          return send(200, { application: 'cellstation-manager', desktop: Boolean(options.desktop), pendingStart, desktopSettings: options.desktopIntegration?.status() || null, operations: operations?.publicState(), siteAppointments:siteAppointments?.publicState(), autoActivation:autoActivation?.publicState(), wechat: wechat?.publicState(), updates: options.updater?.publicState(), csrfToken: csrf, serverTime: clock(), config: store.data.config, accounts: store.accounts(), windows: WINDOWS, plan, jobs, historySelection, scheduledSessions:worker.sessionState?.()||null, rebookingBatch:reviews.batchState?.()||null, rebookingCounts:reviews.batchCounts?.()||{}, events: store.data.events, bindings: store.data.bindings, assignmentRevision: store.data.assignmentRevision, version: '3.1.1' });
+          return send(200, { application: 'cellstation-manager', desktop: Boolean(options.desktop), pendingStart, desktopSettings: options.desktopIntegration?.status() || null, operations: operations?.publicState(), siteAppointments:siteAppointments?.publicState(), autoActivation:autoActivation?.publicState(), wechat: wechat?.publicState(), updates: options.updater?.publicState(), csrfToken: csrf, serverTime: clock(), config: store.data.config, accounts: store.accounts(), windows: WINDOWS, plan, jobs, historySelection, scheduledSessions:worker.sessionState?.()||null, rebookingBatch:reviews.batchState?.()||null, rebookingCounts:reviews.batchCounts?.()||{}, events: store.data.events, bindings: store.data.bindings, assignmentRevision: store.data.assignmentRevision, version: '3.1.2' });
         }
         if (req.method === 'PUT' && url.pathname === '/api/wechat') return send(200, await wechat.update(await body(req)));
         if (req.method === 'POST' && url.pathname === '/api/wechat/test') { await body(req); return send(200, await wechat.test()); }
@@ -258,7 +258,7 @@ async function createManager(options = {}) {
           const jobs = generateJobs(store.data.config, store.accounts(), addDays(date, -7), 1, true).map(job => {
             const id = store.data.bindings[`${date}|${job.windowId}`] || mapping[job.windowId] || null;
             const account = store.accounts().find(a => a.id === id);
-            return { ...job, accountId: id, accountLabel: account?.owner || account?.username || '未分配账号', accountOwner: account?.owner || '', available: Boolean(job.equipmentEnabled && windowsFor(store.data.config, date).find(w => w.id === job.windowId).enabled && account?.enabled && !job.skipped) };
+            return { ...job, accountId: id, accountLabel: account?.owner || account?.username || '未分配账号', accountOwner: account?.owner || '', available: Boolean(job.equipmentEnabled && job.selected && account?.enabled && !job.skipped) };
           });
           return send(200, { simulation: true, date, total: jobs.length, assigned: jobs.filter(j => j.available).length, jobs });
         }
@@ -310,8 +310,15 @@ async function createManager(options = {}) {
     for(const job of Object.values(store.data.jobs))if(job.status==='needs_review'&&job.review?.manualRequired&&clock()-(job.review.checkedAt||0)<86400000)wechat.enqueue(job);
     siteAppointments=options.siteAppointmentsFactory?options.siteAppointmentsFactory(store):new (require('./site-appointments.cjs').SiteAppointments)(store,options.operationsRoot||ROOT,{clock,canStart:()=>!pendingStart&&!autoActivation?.imminent()&&!equipmentTesting&&!operations.checkPromise&&!loginTests.size&&!reviews.active&&!scheduler.busy.size&&!scheduler.prepared.size&&(!store.data.config.enabled||!scheduler.plan(1).some(j=>j.releaseAt>=clock()-60000&&j.releaseAt<=clock()+120000&&!['success','already_exists','failed','needs_review','missed'].includes(store.data.jobs[j.id]?.status)))});
     worker.onCalendar=reviews.onCalendar=(job,snapshot)=>siteAppointments.acceptCalendar?.(job,snapshot);
-    scheduler.beforeJobs=(now,jobs,records)=>{siteAppointments.interruptIfCritical?.(now,jobs,records);if(Object.values(records).some(j=>j.status==='needs_review'&&j.review?.state==='waiting'&&j.review.nextAt<=now))siteAppointments.cancel('正在核对预约，请稍后刷新网站预约').catch(()=>{});};
+    scheduler.beforeJobs=(now,jobs,records)=>{
+      siteAppointments.interruptIfCritical?.(now,jobs,records);
+      const due = Object.values(records).some(j =>
+        (j.status==='needs_review'&&j.review?.state==='waiting'&&j.review.nextAt<=now) ||
+        (j.recovery?.origin==='account-change'&&j.recovery.state==='waiting'&&j.recovery.nextAt<=now));
+      if(due)siteAppointments.cancel('正在核对或处理预约，请稍后刷新网站预约').catch(()=>{});
+    };
     scheduler.externalBusy=accountId=>Boolean(equipmentTesting||siteAppointments.active||reviews.isAccountBusy?.(accountId));
+    scheduler.externalJobBusy=id=>Boolean(reviews.pending?.has(id)||reviews.sessions?.has(id));
     autoActivation=new (require('./auto-activation.cjs').AutomaticActivation)(store,{clock,plan:()=>scheduler.plan(2),start:change=>changeScheduling(true,change),canStart:()=>startupReady&&!shuttingDown&&!pendingStart&&!equipmentTesting&&!loginTests.size&&!operations.checkPromise&&!reviews.active&&!scheduler.busy.size});
     if (options.runScheduler !== false) reviews.start();
     if (options.runScheduler !== false) operations.start();

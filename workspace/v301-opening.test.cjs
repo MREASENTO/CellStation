@@ -206,6 +206,18 @@ test('a timing alert with an unconfirmed save response does not authorize repeat
   assert.equal(page.saves.length,1);
 });
 
+test('a confirmed account permission or quota refusal is a failed save with the website reason', async()=>{
+  for (const reason of ['您的账号没有预约权限', '当天已达到预约额度上限']) {
+    const page = new CalendarPage({ saveAlerts:[reason] });
+    const rejected = [];
+    await assert.rejects(bookWithOpeningRetry(page, request, page.options({
+      onSaveRejected:error=>rejected.push(error),
+    })), error => error.saveRejected === true && error.websiteAlert === reason && error.code === 'WEBSITE_REJECTED');
+    assert.equal(page.saves.length, 1);
+    assert.equal(rejected.length, 1);
+  }
+});
+
 test('a reservation server failure in the waiting frame ends the opening retry and reports the actual error', async()=>{
   const page = new CalendarPage({openAlerts:['提前7天才能预约'], waitingText:'连接预约服务器失败, 请稍后再试!'});
   const siteMessages = [];

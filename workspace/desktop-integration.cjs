@@ -2,15 +2,15 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { reviewNotice } = require('./wechat-notifications.cjs');
+const { safeError } = require('./support-files.cjs');
 const FAILURE = new Set(['failed', 'needs_review', 'missed']);
 function reason(job) {
-  if (job.status === 'needs_review') return reviewNotice(job)?.summary||'保存结果不明确，程序将按当前复核流程处理，请查看执行记录。';
-  if (job.status === 'missed') return '已超过执行时间，未补约。';
-  const message = String(job.message || '');
-  if (/验证码|OCR|登录|密码|账号/.test(message)) return '账号登录或验证码检查未通过。';
-  if (/占用|冲突/.test(message)) return '目标时段已被占用。';
-  if (/timeout|network|网络|超时|ERR_/i.test(message)) return '网络或网站响应异常。';
-  return '预约执行未完成，请查看执行记录。';
+  const message = safeError((job.status === 'needs_review' ? job.review?.message || job.message : job.message) || '');
+  if (/\p{Script=Han}/u.test(message)) return message.slice(0, 120);
+  if (job.status === 'needs_review') return '保存结果待确认，程序将按复核流程查询。';
+  if (job.status === 'missed') return '已超过执行时间。';
+  if (/timeout|network|ERR_|ECONN|ETIMEDOUT/i.test(message)) return '网络或网站响应异常。';
+  return '请查看执行记录。';
 }
 class DesktopIntegration {
   constructor({ app, dataRoot, sendNotification, show, quit, openDirectory, openExternal, chooseBackupPath, revealBackup, startupName = 'CellStation', executablePath = process.execPath, clock = Date.now, batchMs = 1200 }) {
@@ -98,16 +98,21 @@ class DesktopIntegration {
     this.settings.notifiedJobs = Object.fromEntries(Object.entries(this.settings.notifiedJobs).slice(-500));
     this.persist();
     if (!this.settings.failureNotifications) return;
-    this.pending.push({ date: job.date, start: job.start, end: job.end, accountLabel: String(job.accountOwner || job.accountLabel || '未备注使用人').slice(0, 70), status: job.status, kind:notice.kind, title:notice.title, reason: reason(job) });
+    this.pending.push({ date: job.date, start: job.start, end: job.end, equipment:job.equipment?.equipmentName, accountLabel: String(job.accountOwner || job.accountLabel || '未备注使用人').slice(0, 70), status: job.status, kind:notice.kind, title:notice.title, reason: reason(job) });
     if (!this.timer) this.timer = setTimeout(() => { this.timer = null; this.flush(); }, this.batchMs);
   }
   flush() {
     const list = this.pending.splice(0);
     if (!list.length || !this.settings.failureNotifications) return;
-    list.sort((a,b)=>Number(b.kind==='manual_required')-Number(a.kind==='manual_required'));
+    list.sort((a,b)=>Number(b.status==='failed')-Number(a.status==='failed')||Number(b.kind==='manual_required')-Number(a.kind==='manual_required'));
     const first = list[0];
-    const title = first.kind==='manual_required'?(list.length>1?`【请自主复核】CellStation · ${list.filter(j=>j.kind==='manual_required').length}项需你亲自确认`:first.title):list.length > 1 ? `CellStation · ${list.length}项预约需处理` : first.title|| (first.status === 'needs_review' ? 'CellStation · 预约结果需核对' : first.status === 'missed' ? 'CellStation · 已错过预约' : 'CellStation · 预约失败');
-    const content = list.slice(0, 3).map(job => `${job.date} ${job.start}–${job.end} · ${job.accountLabel}\n${job.reason}`).join('\n') + (list.length > 3 ? `\n另有${list.length - 3}项，请查看执行记录。` : '');
+    const labels = { failed:'预约失败', needs_review:'预约结果待核对', missed:'已错过预约' };
+    const counts = Object.entries(labels).map(([status, label]) => {
+      const count = list.filter(j => j.status === status).length;
+      return count ? `${count}项${label}` : '';
+    }).filter(Boolean);
+    const title = list.length > 1 ? `CellStation · ${list.length}项 · ${counts.join(' · ')}` : first.title || ('CellStation · '+labels[first.status]);
+    const content = list.slice(0, 3).map(job => [`${job.date} ${job.start}–${job.end}`,job.equipment,job.accountLabel].filter(Boolean).join(' · ')+'\n'+job.reason).join('\n') + (list.length > 3 ? `\n另有${list.length - 3}项，请查看执行记录。` : '');
     try { this.sendNotification({ title, content: content.slice(0, 240), click: () => this.show('history') }); }
     catch (error) { console.error('WINDOWS_NOTIFICATION_FAILED', error.message); }
   }

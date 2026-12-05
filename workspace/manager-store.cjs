@@ -81,7 +81,7 @@ class ManagerStore {
       if (id && !reserved.has(id) && this.data.accounts.some(a => a.id === id && a.enabled)) { retained[window.id] = id; reserved.add(id); }
     }
     const mapping = shuffleAssignments({ ...this.data.config, windows: assignmentWindows(this.data.config, date) }, this.accounts(), retained, randomInt);
-    this.data.dailyAssignments[date] = { signature, mapping, mode: previous?.mode || 'auto', manualRevision: previous?.manualRevision || 0, createdAt: new Date().toISOString() };
+    this.data.dailyAssignments[date] = { ...previous, signature, mapping, mode: previous?.mode || 'auto', manualRevision: previous?.manualRevision || 0, createdAt: new Date().toISOString() };
     this.persist(); return mapping;
   }
   assignmentView(date) {
@@ -101,10 +101,27 @@ class ManagerStore {
     mapping = Object.fromEntries(Object.entries(mapping).filter(([id]) => assignmentWindows(this.data.config, date).some(w => w.id === id && w.enabled)));
     const manualRevision = (this.data.dailyAssignments[date]?.manualRevision || 0) + 1;
     for (const key of Object.keys(this.data.bindings)) if (key.startsWith(date + '|')) delete this.data.bindings[key];
-    this.data.dailyAssignments[date] = { signature: this.assignmentSignature(date), mapping, mode, manualRevision, createdAt: new Date().toISOString() };
-    this.data.assignmentRevision++;
+    const selectionRevision = ++this.data.assignmentRevision;
+    this.data.dailyAssignments[date] = {
+      signature: this.assignmentSignature(date), mapping, mode, manualRevision, selectionRevision,
+      manualMapping: { ...mapping }, createdAt: new Date().toISOString(),
+    };
     this.event('assignment', message);
     return this.assignmentView(date);
+  }
+  replacementAssignment(job) {
+    const plan = this.data.dailyAssignments[job.date];
+    const revision = plan?.selectionRevision ?? plan?.manualRevision ?? 0;
+    if (!job.windowId || revision <= (job.accountAssignmentRevision ?? 0)) return null;
+    const accountId = (plan.manualMapping || plan.mapping)[job.windowId];
+    if (!accountId || accountId === job.accountId) return null;
+    const { config, accounts } = this.data;
+    const account = accounts.find(a => a.id === accountId && a.enabled && a.passwordCipher);
+    if (!account || account.username === job.accountUsername ||
+        !require('./equipment.cjs').equipmentJobAllowed(config, job) ||
+        config.exclusions.some(e => e.date === job.date && e.windowIds.includes(job.windowId)) ||
+        this.assignment(job.date)[job.windowId] !== accountId) return null;
+    return { account, revision };
   }
   rerandomize(date, revision, now, randomInt) {
     const old = this.checkAssignmentEdit(date, revision, now), config = { ...this.data.config, windows: old.windows };

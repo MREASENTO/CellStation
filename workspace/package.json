@@ -1,6 +1,6 @@
 {
   "name": "cellstation-booking",
-  "version": "3.1.1",
+  "version": "3.1.2",
   "private": true,
   "description": "Local Windows cell station reservation manager",
   "engines": {
@@ -10,7 +10,7 @@
     "playwright": "1.62.1"
   },
   "scripts": {
-    "test": "node --test booking.test.cjs manager.test.cjs desktop-integration.test.cjs operations.test.cjs retry-policy.test.cjs account-owner.test.cjs v07.test.cjs v071.test.cjs",
+    "test": "node --test booking.test.cjs manager.test.cjs desktop-integration.test.cjs operations.test.cjs retry-policy.test.cjs account-owner.test.cjs v07.test.cjs v071.test.cjs v312-booking-results.test.cjs",
     "start": "node manager-server.cjs"
   },
   "devDependencies": {

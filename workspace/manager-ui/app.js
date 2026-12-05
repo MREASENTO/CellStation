@@ -4,7 +4,7 @@ const make = (tag, cls, text) => { const e = document.createElement(tag); if (cl
 const day = ms => new Date(ms + 28800000).toISOString().slice(0, 10);
 const fmt = (ms, full = false) => Number.isFinite(Number(ms)) ? new Date(Number(ms) + 28800000).toISOString().slice(full ? 0 : 11, 23).replace('T', ' ') : '—';
 const identity = a => a.accountOwner || a.owner || a.username || a.accountLabel || '未分配账号';
-const labels = { queued:'等待准备', preparing:'登录准备中', ready:'等待开放', prewarm_wait:'预热未完成', saving:'正在保存', success:'预约成功', already_exists:'已存在', failed:'执行失败', needs_review:'需核对', missed:'已错过', retrying:'等待重试', skipped:'已跳过', disabled:'未分配', planned:'计划中' };
+const labels = { queued:'等待准备', preparing:'登录准备中', ready:'等待开放', prewarm_wait:'预热未完成', saving:'正在保存', success:'预约成功', already_exists:'已存在', failed:'预约失败', needs_review:'预约结果待核对', missed:'已错过', retrying:'等待重试', skipped:'已跳过', disabled:'未分配', planned:'计划中' };
 const reviewBusy = new Set();
 let batchStartPending=false;
 let watchedBatchId = null;
@@ -12,7 +12,28 @@ const batchActive=()=>['running','cancelling'].includes(state?.rebookingBatch?.s
 const batchLabels = {running:'处理中', cancelling:'正在停止', completed:'已完成', cancelled:'已停止', interrupted:'已中断'};
 const needsAction = j => ['needs_review','failed','missed'].includes(j.status);
 const shortMessage = text => String(text || '').replace(/\x1b\[[0-9;]*m/g, '').split('\n')[0];
-const jobLabel = j => ['checking','saving'].includes(j.manualRebooking?.state)?'手动重新预约中':j.status==='needs_review'&&j.review?.protocol>=2 ? j.review.manualRequired?'请自主复核':j.review.state==='rebooking'||j.review.stage==='rebook'?'首次复核后补约中':j.review.state==='checking'?(j.review.stage==='post_rebook'?'补约后即时复核中':j.review.stage==='delayed'?(j.review.protocol===3?'最终复核中':'再次复核中'):'首次复核中'):j.review.stage==='delayed'?(j.review.protocol===3?'等待最终复核':'等待再次复核'):'等待立即复核' : j.status==='needs_review' ? ({waiting:'待自动核对',checking:'正在核对',failed:'核对失败'}[j.review?.state]||'需核对') : ['waiting','running'].includes(j.recovery?.state) ? (j.recovery.state==='waiting'?'等待网站恢复':'恢复预约中') : labels[j.status]||j.status;
+function jobLabel(job) {
+  if (['checking','saving'].includes(job.manualRebooking?.state)) return '手动重新预约中';
+  if (job.status === 'needs_review') {
+    const review = job.review;
+    if (review?.manualRequired) return '预约结果无法确认';
+    if (review?.state === 'rebooking' || review?.stage === 'rebook') return '首次复核后补约中';
+    if (review?.accountAssignmentRevision && review.state === 'checking') return '正在用新账号复核';
+    if (review?.state === 'checking') {
+      return ({ immediate:'首次复核中', post_rebook:'补约后即时复核中', delayed:review.protocol===3?'最终复核中':'再次复核中' })[review.stage] || '正在核对';
+    }
+    if (review?.state === 'waiting' && review.stage === 'delayed') return review.protocol===3?'等待最终复核':'等待再次复核';
+    return '预约结果待核对';
+  }
+  if (job.recovery?.origin === 'account-change' && ['waiting','running'].includes(job.recovery.state)) {
+    if (job.status === 'saving') return '正在用新账号保存';
+    if (job.recovery.state === 'running') return '正在用新账号预约';
+    if (!job.recovery.attempts) return '等待用新账号预约';
+  }
+  if (job.recovery?.state === 'waiting') return '本次预约失败，等待重试';
+  if (job.recovery?.state === 'running' && job.status !== 'saving') return '恢复预约中';
+  return labels[job.status] || job.status;
+}
 const jobTone = j => ['checking','saving'].includes(j.manualRebooking?.state)||j.status==='needs_review'||['waiting','running'].includes(j.recovery?.state)?'review':['success','already_exists'].includes(j.status)?'good':['failed','missed'].includes(j.status)?'bad':'muted';
 function reviewActions(job) {
   const root=make('span','review-actions');root.dataset.jobId=job.id;
@@ -106,7 +127,7 @@ function render() {
   $('#equipment-detail').textContent=`启用 ${state.config.equipments?.filter(e=>e.enabled).length||0} 个设备 · 按列表顺序依次预约 · 备注：cell`;
   $('#equipment-current').textContent='当前：'+state.config.equipment.equipmentName;
   const active = state.jobs.find(j=>j.status==='saving') || state.jobs.find(j=>j.status==='preparing') || state.jobs.find(j=>j.status==='ready') || state.jobs.find(j=>j.status==='retrying') || state.jobs.find(j=>j.status==='prewarm_wait');
-  const activeCaption = active?.status==='prewarm_wait' ? '预热未完成 · 等待开放' : labels[active?.status];
+  const activeCaption = active?.status==='prewarm_wait' ? '预热未完成 · 等待开放' : active && jobLabel(active);
   const selectedCount=state.config.windows.filter(w=>w.enabled).length;
   let caption = state.pendingStart || controlPending ? '启动检测中' : state.config.enabled ? activeCaption || (state.jobs.some(j=>j.review?.state==='checking')?'运行中 · 正在核对':state.jobs.some(j=>j.recovery?.state==='waiting')?'运行中 · 等待网站恢复':state.jobs.some(j=>j.status==='needs_review'&&j.review?.state==='waiting')?'运行中 · 等待自动核对':!selectedCount ? '运行中 · 未选择预约窗口' : selectedCount>enabled.length ? '运行中 · 账号不足' : '运行中 · 等待下次开放') : '已暂停 · 不执行预约';
   $('#persistent-run-status').textContent=caption;$('#persistent-run-status').dataset.active=String(state.config.enabled);
@@ -116,11 +137,29 @@ function render() {
   const notices=[];if(network==='offline')notices.push('网络已断开，可能影响预约。请检查连接。');if(state.config.enabled&&!selectedCount)notices.push('尚未勾选预约窗口；请在“账号管理 → 时段与分配”中选择。');if(selectedCount>enabled.length)notices.push('所选窗口多于启用账号，未分配的窗口不会执行；请调整窗口或启用更多账号。');$('#runtime-warning').hidden=!notices.length;$('#runtime-warning').textContent=notices.join(' ');
   window.cellStationRenderV100?.(state); renderSettings(); renderPersonal(); renderSite(); renderAccounts(); renderTeam(); renderWindows(); renderAssignment(); if(view==='accounts')loadAssignment().catch(e=>toast(e.message,true));
   renderBatchRebooking();
+  renderBookingResult();
   if (view==='history') { renderBatchResults(); renderHistory(); renderActivity(); }
   loadDaily();
   renderHealth(); renderExclusions(); updateClock();
   $('#desktop-settings-hint').hidden=state.desktop;
   $('.local-badge').textContent=state.desktop?'桌面版':'本机服务';
+}
+function renderBookingResult() {
+  const today = day(state.serverTime);
+  const latest = state.jobs.reduce((recent, job) => {
+    const finished = (job.status === 'failed' && !['running','waiting'].includes(job.recovery?.state)) ||
+      job.status === 'missed' || (job.status === 'needs_review' && job.review?.manualRequired);
+    return finished && job.date >= today && (!recent || job.updatedAt > recent.updatedAt) ? job : recent;
+  }, null);
+  const box = $('#booking-result');
+  box.hidden = !latest;
+  if (!latest) return;
+  box.classList.toggle('review', latest.status === 'needs_review');
+  const detail = latest.status === 'needs_review' ? latest.review?.message || latest.message : latest.message;
+  const text = [jobLabel(latest), `${latest.date} ${latest.start}–${latest.end}`, latest.equipment?.equipmentName, identity(latest), shortMessage(detail)].filter(Boolean).join(' · ');
+  const message = $('#booking-result-message');
+  if (message.textContent !== text) message.textContent = text;
+  $('#booking-result-record').dataset.jobId = latest.id;
 }
 function renderSettings() {
   const d=state.desktopSettings;
@@ -295,7 +334,7 @@ function renderPlan(report) {
 
 function renderPlanSlot(job, recorded) {
   const row = make('div', 'slot-row'), context = make('div', 'slot-context'), outcome = make('div', 'slot-outcome');
-  const tone = jobTone(job), message = shortMessage(job.review?.message || job.message);
+  const tone = jobTone(job), message = shortMessage(job.status==='needs_review' ? job.review?.message || job.message : job.message);
   const status = make('span', 'slot-status '+tone);
   const indicator = make('span', 'slot-indicator', { good:'✓', bad:'✕', review:'?', muted:'·' }[tone]);
   indicator.setAttribute('aria-hidden', 'true');
@@ -467,21 +506,32 @@ function renderHistory() {
     const row=make('tr'),time=make('td');time.append(make('strong','',j.date+' '+j.start+'–'+j.end),make('span','small',j.equipment?.equipmentName||'历史仪器'));
     const detail=make('td','',shortMessage(j.message));detail.title=j.message||'';
     if(j.review?.message&&j.review.message!==j.message)detail.append(make('span','small '+(j.review.state==='verified'?'good':'review'),j.review.message));
+    if(j.originalFailureMessage)detail.append(make('span','small','首次尝试：'+j.originalFailureMessage));
     if(j.recheckedAt)detail.append(make('strong','confirmation','复核读回确认 '+fmt(j.recheckedAt,true)));
     if(j.review?.state==='waiting')detail.append(make('span','small review',j.review.protocol>=2?(j.review.stage==='immediate'?'首次复核将在账号空闲后立即执行':j.review.stage==='rebook'?'将立即处理首次补约':'最终复核时间 '+fmt(j.review.nextAt,true)):'自动核对时间 '+fmt(j.review.nextAt,true)));
-    for(const h of j.review?.history||[]){const name={manual_rebook:'重新预约前核对',immediate:'首次复核',post_rebook:'补约后即时复核',delayed:j.review?.protocol===3?'最终复核':'再次复核',manual:'手动复核',legacy:'旧版复核'}[h.stage]||'复核';detail.append(make('span','small '+(h.outcome==='verified'?'good':'review'),`${name} ${fmt(h.checkedAt,true)} · ${h.outcome==='verified'?'已确认':'未确认'}`));}
+    for(const h of j.review?.history||[]){const name={manual_rebook:'重新预约前核对',immediate:'首次复核',post_rebook:'补约后即时复核',delayed:j.review?.protocol===3?'最终复核':'再次复核',manual:'手动复核',legacy:'旧版复核'}[h.stage]||'复核';const result={verified:'已确认预约',free:'时段空闲',occupied:'已被非团队账号占用',unclear:'预约归属待确认',error:'查询失败'}[h.outcome]||'未确认';detail.append(make('span','small '+(h.outcome==='verified'?'good':'review'),`${name} ${fmt(h.checkedAt,true)} · ${result}`));}
     if(j.review?.rebooking){const r=j.review.rebooking;detail.append(make('span','small review','首次补约：'+(r.message||r.state)+(r.submittedAt?' · 提交 '+fmt(r.submittedAt,true):'')+' · 最多额外提交一次'));}
     if(j.recovery?.state==='waiting')detail.append(make('span','small review','下次登录重试 '+fmt(j.recovery.nextAt,true)));
     if(j.manualRebooking){const r=j.manualRebooking;detail.append(make('span','small '+(['success','already_exists'].includes(r.state)?'good':'review'),`手动重新预约 · ${fmt(r.startedAt,true)} · ${r.message||({checking:'正在核对并准备',saving:'正在保存'}[r.state]||r.state)}`));if(r.submittedAt)detail.append(make('span','small','手动保存调用 '+fmt(r.submittedAt,true)));if(r.confirmedAt)detail.append(make('strong','confirmation','手动预约确认 '+fmt(r.confirmedAt,true)));}
     if(j.manualRebooking?.previousMessage)detail.append(make('span','small','重新预约前结果：'+j.manualRebooking.previousMessage));
     if(j.manualRebookingHistory?.length){const h=make('details','timeline');h.append(make('summary','','查看此前手动重新预约记录'));for(const r of j.manualRebookingHistory)h.append(make('p','small',`${fmt(r.startedAt,true)} · ${r.message||r.state}${r.confirmedAt?' · 确认 '+fmt(r.confirmedAt,true):''} · 操作前结果：${r.previousMessage||'未记录'}`));detail.append(h);}
+    if (j.previousAccountAttempts?.length) {
+      const history = make('details','timeline');
+      history.append(make('summary','','查看换号前的预约记录'));
+      for (const attempt of j.previousAccountAttempts) {
+        history.append(make('p','small',`${attempt.accountLabel || '原账号'} · ${labels[attempt.status] || attempt.status} · ${attempt.message || '无结果说明'}`));
+        if (attempt.originalFailureMessage) history.append(make('p','small',attempt.originalFailureMessage));
+      }
+      detail.append(history);
+    }
     if(needsAction(j))detail.append(reviewActions(j));
     if(j.savingAt) detail.append(make('span','small',(j.manualRebooking?'原始保存调用 ':'保存调用 ')+fmt(j.savingAt,true)));
     if(j.confirmedAt) detail.append(make('strong','confirmation','网站读回确认 '+fmt(j.confirmedAt,true)),make('span','small',`开放→确认 ${j.confirmationDelayMs} ms · 保存→确认 ${j.submissionToConfirmationMs ?? '—'} ms`));
     if(j.reservationId) detail.append(make('span','small','预约编号 '+j.reservationId));
     const timeline=make('details','timeline'),summary=make('summary','','查看步骤时间与耗时（毫秒）');timeline.dataset.id=j.id;timeline.open=expanded.has(j.id);timeline.append(summary);
-    for(const t of j.timeline||[]) { const line=make('div','timeline-row');line.append(make('time','',fmt(t.at,true)),make('b','',steps[t.step]||t.step),make('span','',t.detail),make('span','mono',`+${t.elapsedMs.toFixed(3)} ms`));timeline.append(line); } if(!(j.timeline||[]).length)timeline.append(make('p','muted','旧版记录未采集步骤时间。'));detail.append(timeline);
-    if(j.diagnosticId){time.append(button('查看诊断截图',()=>showFailure(j)));detail.append(button('导出诊断ZIP',async()=>exportResult(await api('diagnostics/export',{jobId:j.id}))));}
+    for(const t of j.timeline||[]) { const line=make('div','timeline-row');line.append(make('time','',fmt(t.at,true)),make('b','',t.step==='account_reassigned'?'更换预约账号':steps[t.step]||t.step),make('span','',t.detail),make('span','mono',`+${t.elapsedMs.toFixed(3)} ms`));timeline.append(line); } if(!(j.timeline||[]).length)timeline.append(make('p','muted','旧版记录未采集步骤时间。'));detail.append(timeline);
+    const diagnosticId = j.diagnosticId || j.diagnosticIds?.at(-1);
+    if(diagnosticId){time.append(button('查看诊断截图',()=>showFailure(j,diagnosticId)));detail.append(button('导出诊断ZIP',async()=>exportResult(await api('diagnostics/export',{jobId:j.id,diagnosticId}))));}
     row.append(time,make('td','',identity(j)),make('td','mono',fmt(j.releaseAt,true)),make('td','status-'+j.status+' '+jobTone(j),jobLabel(j)),detail);root.append(row);
   }
 }
@@ -563,6 +613,10 @@ function showView(name, jobId = null) {
   if (view==='accounts') loadAssignment().catch(e=>toast(e.message,true));
   loadDaily(true);
 }
+$('#booking-result-record').addEventListener('click', event => {
+  showView('history', event.currentTarget.dataset.jobId);
+  $('#history-title').focus();
+});
 for (const node of document.querySelectorAll('.nav')) node.addEventListener('click', () => showView(node.dataset.view));
 $('#history-all').addEventListener('click', () => {
   showView('history');
