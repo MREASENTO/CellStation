@@ -1,14 +1,14 @@
 {
   "release": {
-    "version": "3.1.1",
-    "url": "https://github.com/MREASENTO/CellStation/releases/download/v3.1.1/CellStation-v3.1.1-win64.zip",
-    "sha256": "f52e2437b6342e57b3923c5a074f95841b5455c0ffc72b0795082cc29cd65c67",
-    "size": 368505099,
-    "publishedAt": "2026-12-04T10:59:33.159Z",
-    "gitRevision": "c58ace97ec97c8c0518515097dcdfa3edd993f55",
-    "gitRef": "app-v3.1.1",
+    "version": "3.1.2",
+    "url": "https://github.com/MREASENTO/CellStation/releases/download/v3.1.2/CellStation-v3.1.2-win64.zip",
+    "sha256": "5c916091feab9179d4c454229dda176be143f0d6b48d2f70d63ead37bae03ab4",
+    "size": 368509651,
+    "publishedAt": "2026-12-05T02:03:42.207Z",
+    "gitRevision": "702e5389e7af63041430496c75a2d8e14fd3536b",
+    "gitRef": "app-v3.1.2",
     "gitRuntimeId": "c90e386c9bc2a98746c9be7adcfc44fa2a19e3065badad4da606522f760c17ca",
-    "gitManifestSha256": "9932aaa547d6ae7e15be7a7adc85092a3082b1ee4da8538574afc3b92676403d"
+    "gitManifestSha256": "2363b7b943b416d34ff22a1622ff96ab682b29bc9f5eb0055272efc62049e845"
   },
-  "signature": "1Vl5BFBF8bDnTN4c6kMJHn1oFbC7BvT7B7x2a7IBKIvSJG6NUFD6iP+SjUcsXdUXYFE3qjlZPdPUOMFmX7eADQ=="
+  "signature": "DWOgpj/Znuuj8ML/aQrqFsXOpkGGpviR+n6VcR4DTu6aOK/EFbO9vvZe8oYYGAtqz3aGIGvphLcScuolxzRTAQ=="
 }
