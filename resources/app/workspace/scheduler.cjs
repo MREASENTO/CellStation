@@ -1,7 +1,7 @@
 'use strict';
 const { generateJobs, windowsFor, shanghaiDate, addDays } = require('./schedule-logic.cjs');
 const { recorder } = require('./timeline.cjs');
-const { slotKey } = require('./equipment.cjs');
+const { slotKey, equipmentList, equipmentJobAllowed } = require('./equipment.cjs');
 const { safeError } = require('./support-files.cjs');
 const TERMINAL = new Set(['success', 'already_exists', 'failed', 'needs_review', 'missed']);
 const PREWARM_WAIT = 'prewarm_wait';
@@ -57,14 +57,60 @@ class Scheduler {
     await Promise.allSettled([...this.busy.values()]);
     await this.worker.close();
   }
+  queueAccountChanges(now) {
+    const records = Object.values(this.store.data.jobs);
+    const slotCounts = new Map();
+    for (const job of records) {
+      const key = slotKey(job);
+      slotCounts.set(key, (slotCounts.get(key) || 0) + 1);
+    }
+    for (const job of records) {
+      const usageAt = Date.parse(`${job.date}T${job.start}:00+08:00`);
+      if (!(job.releaseAt <= now && now < usageAt) || slotCounts.get(slotKey(job)) !== 1 ||
+          this.busy.has(job.id) || this.prepared.has(job.id) || this.externalJobBusy?.(job.id) ||
+          ['checking', 'saving'].includes(job.manualRebooking?.state) || job.reservationId) continue;
+      const withdrawn = job.status === 'skipped' && job.recovery?.origin === 'account-change';
+      if (!withdrawn && !['failed', 'missed', 'queued', 'retrying'].includes(job.status)) continue;
+      if ((saveAttempted(job) || job.manualRebooking?.submittedAt != null) && job.review?.outcome !== 'not_booked') continue;
+      const assignment = this.store.replacementAssignment(job);
+      if (!assignment) continue;
+      this.snapshots.delete(job.id);
+      clearTimeout(this.releaseTimers.get(job.id));
+      this.releaseTimers.delete(job.id);
+      const { account, revision } = assignment;
+      const equipment = equipmentList(this.store.data.config).find(e => e.equipmentId === (job.equipment?.equipmentId || 37));
+      const accountLabel = account.owner || account.username;
+      const previous = {
+        accountId: job.accountId, accountLabel: job.accountLabel, status: job.status,
+        message: job.message, originalFailureMessage: job.originalFailureMessage, updatedAt: job.updatedAt, savingAt: job.savingAt,
+        review: job.review, recovery: job.recovery, diagnosticId: job.diagnosticId, timeline: job.timeline,
+      };
+      const time = new Date(now).toISOString();
+      this.store.job(job, {
+        accountId: account.id, accountUsername: account.username, accountLabel, accountOwner: account.owner || '',
+        equipment, equipmentOrder: equipment.order, accountAssignmentRevision: revision, reassignedAt: now,
+        status: 'queued', prepareAttempts: 0, retryCount: 0, retryAt: null, retryLimit: undefined, retryPhase: undefined,
+        savingAt: null, delayMs: null, review: undefined, readOnlyReview: undefined, recheckedAt: undefined,
+        originalFailureMessage: undefined,
+        prewarmIssue: null, diagnosticId: undefined, manualRebooking: undefined,
+        manualRebookingHistory: [...(job.manualRebookingHistory || []), ...(job.manualRebooking ? [job.manualRebooking] : [])].slice(-30),
+        previousAccountAttempts: [...(job.previousAccountAttempts || []), previous].slice(-30),
+        timeline: [{ step: 'account_reassigned', at: now, time, elapsedMs: 0, detail: `${job.accountLabel || '原账号'} → ${accountLabel}` }],
+        recovery: { state: 'waiting', phase: 'account-change', origin: 'account-change', nextAt: now, attempts: 0 },
+        message: '账号分配已更新，等待用新账号核对时段并重新预约',
+      });
+    }
+  }
   async tick() {
     const config = this.store.data.config;
     if (this.stopping || !config.enabled) return;
     const now = this.clock();
+    this.queueAccountChanges(now);
     const normal=this.plan(2),late=config.catchUpEnabled===false?[]:this.catchUpPlan(now);
     const pending = new Map([...normal,...late].map(j => [j.id, j]));
     for (const [id, snapshot] of this.snapshots) pending.set(id, snapshot);
-    for (const record of Object.values(this.store.data.jobs)) {
+    const records = Object.values(this.store.data.jobs).sort((a, b) => a.releaseAt - b.releaseAt || a.equipmentOrder - b.equipmentOrder);
+    for (const record of records) {
       if (record.recovery?.state === 'waiting' || (record.status === PREWARM_WAIT && !pending.has(record.id))) {
         pending.set(record.id, { ...record });
       }
@@ -111,17 +157,27 @@ class Scheduler {
         const startsAt=Date.parse(`${job.date}T${job.start}:00+08:00`);
         const account=this.store.data.accounts.find(a=>a.id===job.accountId&&a.enabled);
         const equipment=(config.equipments||[config.equipment]).find(e=>e.equipmentId===(job.equipment?.equipmentId||37)&&e.enabled!==false);
-        const stillAssigned=require('./equipment.cjs').equipmentJobAllowed(config,job)&&this.store.assignment(job.date)[job.windowId]===job.accountId;
+        const stillAssigned=equipmentJobAllowed(config,job)&&this.store.assignment(job.date)[job.windowId]===job.accountId&&
+          !(config.exclusions||[]).some(e=>e.date===job.date&&e.windowIds.includes(job.windowId));
         if (now >= startsAt || !account || !equipment || !stillAssigned || saveAttempted(record)) {
-          this.store.job(job,{...(saveAttempted(record)?{status:'needs_review'}:{}),recovery:{...record.recovery,state:'stopped'},message:now>=startsAt?'已到原使用时段，停止网站恢复重试':!stillAssigned||!account||!equipment?'原计划配置已修改，停止网站恢复重试':'已进入保存阶段，停止补约并保留核对记录'});
+          const status = saveAttempted(record) ? 'needs_review' : record.status === 'queued' ? (now >= startsAt ? 'missed' : 'skipped') : record.status;
+          this.store.job(job,{status,recovery:{...record.recovery,state:'stopped'},message:now>=startsAt?'已到使用时段，停止重试':!stillAssigned||!account||!equipment?'计划配置已修改，停止本次重试':'已进入保存阶段，转入预约结果核对'});
           continue;
         }
-        if (record.recovery.nextAt > now || [...this.activeAccounts.values()].includes(job.accountId) || this.externalBusy?.(job.accountId)) continue;
-        const otherDue=[...pending.values()].some(other=>other.id!==job.id&&other.accountId===job.accountId&&other.releaseAt<=now+config.prewarmSeconds*1000&&!TERMINAL.has(this.store.data.jobs[other.id]?.status));
+        if (record.recovery.nextAt > now || job.releaseAt > now || [...this.activeAccounts.values()].includes(job.accountId) ||
+            this.externalBusy?.(job.accountId) || this.externalJobBusy?.(job.id)) continue;
+        const otherDue=[...pending.values()].some(other=>{
+          const otherRecord=this.store.data.jobs[other.id];
+          return other.id!==job.id&&other.accountId===job.accountId&&other.releaseAt>=now-config.graceSeconds*1000&&
+            other.releaseAt<=now+config.prewarmSeconds*1000&&otherRecord?.recovery?.state!=='waiting'&&!TERMINAL.has(otherRecord?.status);
+        });
         if(otherDue)continue;
         this.snapshots.delete(job.id);
         job={...job,recovery:{...record.recovery,state:'running',attempts:(record.recovery.attempts||0)+1}};
-        this.store.job(job,{status:'queued',recovery:job.recovery,retryAt:null,message:'网站恢复重试：重新登录，核对原计划后预约原时段'});
+        const message = job.recovery.origin === 'account-change'
+          ? '正在用新分配的账号登录，核对原设备和时段'
+          : '网站恢复重试：重新登录，核对原计划后预约原时段';
+        this.store.job(job,{status:'queued',recovery:job.recovery,retryAt:null,message});
       }
       const recovering=this.store.data.jobs[job.id]?.recovery?.state==='running';
       if (TERMINAL.has(record?.status) && !recovering) { this.snapshots.delete(job.id); continue; }
@@ -162,6 +218,8 @@ class Scheduler {
     if (this.snapshots.has(job.id)) return this.snapshots.get(job.id);
     const task = { ...job };
     task.accountUsername ||= this.store.data.accounts.find(a=>a.id===job.accountId)?.username;
+    const plan = this.store.data.dailyAssignments[job.date];
+    task.accountAssignmentRevision ??= plan?.selectionRevision ?? plan?.manualRevision ?? 0;
     const account = this.store.data.accounts.find(a => a.id === job.accountId);
     if (!account) throw new Error('账号不存在');
     Object.defineProperty(task, 'runtime', { value: { config: structuredClone(this.store.data.config), account: structuredClone(account), manualRevision: this.store.data.dailyAssignments[job.date]?.manualRevision || 0 } });
@@ -170,7 +228,14 @@ class Scheduler {
     return task;
   }
   assignmentMatches(job) {
-    const currentDevice=require('./equipment.cjs').equipmentList(this.store.data.config).find(e=>e.equipmentId===(job.equipment?.equipmentId||37));
+    const { config, accounts } = this.store.data;
+    if (job.recovery?.origin === 'account-change') {
+      const account = accounts.find(a => a.id === job.accountId);
+      return Boolean(account?.enabled && account.revision === job.runtime?.account.revision &&
+        equipmentJobAllowed(config, job) && this.store.assignment(job.date)[job.windowId] === job.accountId &&
+        !config.exclusions.some(e => e.date === job.date && e.windowIds.includes(job.windowId)));
+    }
+    const currentDevice=equipmentList(config).find(e=>e.equipmentId===(job.equipment?.equipmentId||37));
     if((currentDevice?.bookingSchedule||job.equipment?.bookingSchedule)&&!require('./equipment.cjs').equipmentJobAllowed(this.store.data.config,job))return false;
     const plan = this.store.data.dailyAssignments[job.date];
     if (!job.runtime || (plan?.manualRevision || 0) === job.runtime.manualRevision) return true;
@@ -183,7 +248,14 @@ class Scheduler {
     await this.worker.releaseSession?.(job.accountId, job.id);
     this.snapshots.delete(job.id);
     const record = this.store.data.jobs[job.id];
-    if (record && !TERMINAL.has(record.status) && record.status !== 'saving') this.store.job(job, { status: 'queued', retryAt: null, prewarmIssue: null, message: '手动分配已修改，旧准备任务已撤下；按新分配处理尚未保存的时段' });
+    if (record && !TERMINAL.has(record.status) && record.status !== 'saving') {
+      const replaced = record.recovery?.origin === 'account-change';
+      this.store.job(job, {
+        status: replaced ? 'skipped' : 'queued',
+        ...(replaced ? { recovery: this.finishedRecovery(job, 'stopped') } : {}),
+        retryAt: null, prewarmIssue: null, message: '分配已修改，已撤下尚未保存的准备任务',
+      });
+    }
   }
   async prepare(job) {
     job = this.snapshot(job);
@@ -320,9 +392,9 @@ class Scheduler {
         ...(uncertain && openingRetry ? { readOnlyReview: !bookingServerConnectionFailed } : {}),
         recovery: this.finishedRecovery(job, 'stopped'),
         diagnosticId: error.diagnosticId,
-        message: uncertain ? reviewMessage + String(error.message).slice(0, 650) : String(error.message).slice(0, 800),
+        message: uncertain ? reviewMessage + safeError(error) : safeError(error),
       });
-      this.store.event('error', `${job.date} ${job.start} · ${job.accountLabel} · ${uncertain ? '保存结果需复核，程序将立即查询' : '执行未完成'}`);
+      this.store.event('error', `${job.date} ${job.start} · ${job.accountLabel} · ${uncertain ? '保存结果待核对' : '预约失败'} · ${safeError(error)}`);
     } finally { this.prepared.delete(job.id); await this.worker.releaseSession?.(job.accountId, job.id); }
   }
   retry(job, error, phase) {
@@ -347,7 +419,7 @@ class Scheduler {
     const record=this.store.data.jobs[job.id],now=this.clock(),nextAt=Math.max(now,(failedAt??now)+RECOVERY_INTERVAL);
     if(!this.store.data.config.enabled||error.code==='CAPTCHA_RETRIES_EXHAUSTED'||!recoverable(error)||saveAttempted(record)||nextAt>=Date.parse(`${job.date}T${job.start}:00+08:00`))return false;
     const recovery={...record?.recovery,state:'waiting',nextAt,phase,attempts:record?.recovery?.attempts||0};
-    this.store.job(job,{status:'failed',prewarmIssue:null,recovery,diagnosticId:error.diagnosticId,message:`网站或登录暂不可用，将按5分钟间隔重试原时段。${String(error.message).slice(0,400)}`});
+    this.store.job(job,{status:'failed',prewarmIssue:null,recovery,diagnosticId:error.diagnosticId,message:`网站或登录暂不可用，将按5分钟间隔重试原时段。${safeError(error)}`});
     // An unavailable account is probed once per five minutes, even with several overdue slots.
     for(const other of Object.values(this.store.data.jobs))if(other.id!==job.id&&other.accountId===job.accountId&&other.recovery?.state==='waiting'&&other.recovery.nextAt<nextAt)this.store.job(other,{recovery:{...other.recovery,nextAt}});
     return true;

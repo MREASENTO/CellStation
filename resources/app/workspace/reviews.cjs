@@ -6,7 +6,8 @@ const { openEquipment, ensureWeek, calendarComponents } = require('./reservation
 const { rulesFor } = require('./equipment.cjs');
 const { DEFAULT_CAPTCHA_RETRIES, validDate,windowsFor } = require('./schedule-logic.cjs');
 const { recorder }=require('./timeline.cjs');
-const { minutes, assessComponents } = require('./booking-logic.cjs');
+const { minutes, assessComponents, normalizedEnd } = require('./booking-logic.cjs');
+const identity = require('./site-identity.cjs');
 const { safeError, captureFailure } = require('./support-files.cjs');
 const INTERVAL = 5 * 60000;
 function reviewPlan(job) {
@@ -21,7 +22,7 @@ class Reviews {
   constructor(store, root, { clock = Date.now, canRun = () => true, controlVersion = () => 0, launch, login = automaticLogin, open = openEquipment, week = ensureWeek, components = calendarComponents, bookingApi = require('./reservation.cjs'), pause = ms=>new Promise(resolve=>setTimeout(resolve,ms)) } = {}) {
     Object.assign(this, { store, root, clock, canRun, controlVersion, login, open, week, components, bookingApi, pause });
     this.launch = launch || (options => require('playwright').chromium.launch(options));
-    this.sessions = new Map(); this.pending = new Map(); this.pendingPersonal = new Map(); this.closed = false;
+    this.sessions = new Map(); this.pending = new Map(); this.pendingAccounts = new Map(); this.pendingPersonal = new Map(); this.closed = false;
     this.manualRequests = new Map();require('./manual-rebooking.cjs').recoverManual(this);
     this.batchRebooking=new (require('./batch-rebooking.cjs').BatchRebooking)(this);
     for(const job of Object.values(store.data.jobs)) {
@@ -37,14 +38,18 @@ class Reviews {
   cancelBatch(id){return this.batchRebooking.cancel(id);}
   batchState(){return this.batchRebooking.publicState();}
   batchCounts(){return this.batchRebooking.counts();}
-  otherAccountBusy(accountId,id) { return [...this.pendingPersonal].some(([key,value])=>key!==id&&value===accountId)||[...this.pending.keys()].some(key=>key!==id&&(this.store.data.jobs[key]?.accountId===accountId||this.store.data.jobs[key]?.manualRebooking?.accountId===accountId))||[...this.sessions].some(([key,e])=>key!==id&&e.accountId===accountId); }
-  isAccountBusy(accountId) { return [...this.pendingPersonal.values()].includes(accountId)||[...this.pending.keys()].some(id=>this.store.data.jobs[id]?.accountId===accountId||this.store.data.jobs[id]?.manualRebooking?.accountId===accountId)||[...this.sessions.values()].some(e=>!e.visible&&e.accountId===accountId); }
-  target(id) {
+  pendingUses(id, accountId) {
+    const job = this.store.data.jobs[id];
+    return (this.pendingAccounts.get(id) || job?.accountId) === accountId || job?.manualRebooking?.accountId === accountId;
+  }
+  otherAccountBusy(accountId,id) { return [...this.pendingPersonal].some(([key,value])=>key!==id&&value===accountId)||[...this.pending.keys()].some(key=>key!==id&&this.pendingUses(key,accountId))||[...this.sessions].some(([key,e])=>key!==id&&e.accountId===accountId); }
+  isAccountBusy(accountId) { return [...this.pendingPersonal.values()].includes(accountId)||[...this.pending.keys()].some(id=>this.pendingUses(id,accountId))||[...this.sessions.values()].some(e=>!e.visible&&e.accountId===accountId); }
+  target(id, replacement) {
     const job = this.store.data.jobs[id];
     if (!job || !['needs_review','failed','missed','already_exists','success'].includes(job.status)) throw new Error('该记录当前不需要核对');
-    const account = this.store.data.accounts.find(a => a.id === job.accountId || (job.accountUsername && a.username === job.accountUsername));
+    const account = replacement || this.store.data.accounts.find(a => a.id === job.accountId || (job.accountUsername && a.username === job.accountUsername));
     if (!account) throw new Error('原账号已移除，请先在账号管理中重新添加原账号，再从首页打开网站核对');
-    if (job.accountUsername && job.accountUsername !== account.username) throw new Error('当前账号与原预约账号不一致');
+    if (!replacement && job.accountUsername && job.accountUsername !== account.username) throw new Error('当前账号与原预约账号不一致');
     reviewPlan(job);
     return { job: structuredClone(job), account: structuredClone(account), rules: rulesFor(job.equipment) };
   }
@@ -52,7 +57,7 @@ class Reviews {
   intervalText(){return this.intervalMs()/1000+'秒';}
   observe(job) {
     job=this.store.data.jobs[job.id]||job;if(job.status!=='needs_review')return job;
-    const permitRebooking=this.store.data.config.reviewRebookEnabled!==false&&!job.readOnlyReview;
+    const permitRebooking=this.store.data.config.reviewRebookEnabled!==false&&!job.readOnlyReview&&!job.review?.accountAssignmentRevision;
     if(job.review?.protocol>=2){
       if(job.review.protocol===2&&permitRebooking&&!job.review.manualRequired&&(job.review.autoAttempts||0)<=1){const done=job.review.autoAttempts||0;return this.store.job(job,{review:{...job.review,protocol:3,state:'waiting',stage:done?'rebook':'immediate',nextAt:this.clock(),notice:undefined,message:done?'首次复核未确认，准备尝试一次补约':'等待首次复核'}});}
       return job;
@@ -61,9 +66,32 @@ class Reviews {
     const record=this.store.job(job,{review:{protocol,cycleId:randomUUID(),state:'waiting',stage:'immediate',nextAt:this.clock(),automatic:true,autoAttempts:0,attempts:job.review?.attempts||0,history,message:protocol===3?'等待立即复核；未确认时核对空闲后补约一次，再即时复核并按设置等待最终复核。':'等待立即复核；查询原账号、原设备和原时段。'}});
     this.nudge();return record;
   }
+  prepareReplacementReview(job) {
+    if (this.pending.has(job.id) || this.sessions.has(job.id) || this.clock() >= Date.parse(`${job.date}T${job.start}:00+08:00`)) return job;
+    const assignment = this.store.replacementAssignment(job);
+    const previous = job.review;
+    if (!assignment || previous.accountAssignmentRevision === assignment.revision) return job;
+    // Preserve a wait that was already scheduled after a potentially successful save.
+    const waiting = previous.state === 'waiting' && previous.stage === 'delayed';
+    const final = waiting || previous.manualRequired;
+    return this.store.job(job, {
+      review: {
+        ...previous, protocol: 2, cycleId: randomUUID(), accountAssignmentRevision: assignment.revision,
+        state: 'waiting', stage: final ? 'delayed' : 'immediate', autoAttempts: 0, automatic: true,
+        manualRequired: false, notice: undefined, scheduledFrom: waiting ? previous.scheduledFrom : undefined,
+        nextAt: waiting ? previous.nextAt : this.clock(),
+        message: '时段已更换账号，将使用新分配的账号查询原设备和时段的预约结果。',
+      },
+    });
+  }
+  replacementReviewAccount(job) {
+    if (!job?.review?.accountAssignmentRevision) return undefined;
+    const assignment = this.store.replacementAssignment(job);
+    return assignment?.revision === job.review.accountAssignmentRevision ? assignment.account : undefined;
+  }
   nudge() { if(this.started&&!this.nudgePending){this.nudgePending=true;queueMicrotask(()=>{this.nudgePending=false;this.tick().catch(()=>{});});} }
   reschedule() {
-    for(const job of Object.values(this.store.data.jobs))if(job.status==='needs_review'&&job.review?.protocol>=2&&job.review.state==='waiting'&&job.review.stage==='delayed') {
+    for(const job of Object.values(this.store.data.jobs))if(job.status==='needs_review'&&job.review?.protocol>=2&&job.review.state==='waiting'&&job.review.stage==='delayed'&&Number.isFinite(job.review.scheduledFrom)) {
       const nextAt=job.review.scheduledFrom+this.intervalMs();
       if(nextAt!==job.review.nextAt)this.store.job(job,{review:{...job.review,nextAt,intervalSeconds:this.intervalMs()/1000,intervalMinutes:this.intervalMs()/60000,message:`已按当前设置安排${job.review.protocol===3?'最终':'再次'}复核，等待${this.intervalText()}。`}});
     }
@@ -74,8 +102,11 @@ class Reviews {
     if(this.ticking||this.closed||this.batchRebooking.active||!this.store.data.config.enabled)return;this.ticking=true;
     try{for(const item of Object.values(this.store.data.jobs)){
       if(this.batchRebooking.active)break;
-      if(item.status!=='needs_review')continue;const job=this.observe(item);
-      if(job.review.state==='waiting'&&job.review.nextAt<=this.clock()&&!this.pending.size&&![...this.sessions.values()].some(e=>e.accountId===job.accountId)&&this.canRun(job)){
+      if(item.status!=='needs_review')continue;
+      const job=this.prepareReplacementReview(this.observe(item));
+      const accountId=this.replacementReviewAccount(job)?.id || job.accountId;
+      if(job.review.state==='waiting'&&job.review.nextAt<=this.clock()&&!this.pending.size&&
+          !this.sessions.has(job.id)&&![...this.sessions.values()].some(e=>e.accountId===accountId)&&this.canRun({...job,accountId})){
         try{await this.recheck(job.id,true);}catch(error){this.finish(job,null,safeError(error),true,job.review.stage==='rebook'?'post_rebook':job.review.stage||'immediate',this.clock(),'error');}
       }
     }}finally{this.ticking=false;}
@@ -84,21 +115,40 @@ class Reviews {
     job=this.store.data.jobs[job.id]||job;
     const base=job.review||{},inFlow=job.status==='needs_review'&&base.protocol>=2,newFlow=base.protocol===3,checkedAt=this.clock();
     const count=newFlow?({immediate:1,post_rebook:2,delayed:3}[stage]||0):({immediate:1,delayed:2}[stage]||0),autoAttempts=inFlow?Math.max(base.autoAttempts||0,count):0;
-    const rebookNext=inFlow&&newFlow&&!match&&stage==='immediate',waiting=inFlow&&!match&&(rebookNext||autoAttempts<(newFlow?3:2)),manualRequired=inFlow&&!match&&!waiting;
+    const priorConfirmation = job.reservationId || ['created', 'already_exists'].includes(base.rebooking?.outcome);
+    const knownFailure = inFlow && !match && !priorConfirmation && checkedAt < Date.parse(`${job.date}T${job.start}:00+08:00`) &&
+      ['delayed', 'manual'].includes(stage) && ['free', 'occupied'].includes(outcome);
+    const rebookNext=inFlow&&newFlow&&!match&&stage==='immediate';
+    const waiting=inFlow&&!match&&!knownFailure&&(rebookNext||autoAttempts<(newFlow?3:2));
+    const manualRequired=inFlow&&!match&&!waiting&&!knownFailure;
     const nextStage=rebookNext?'rebook':waiting?'delayed':'finished';
-    const message=match?'复核确认该设备时段已有本团队的预约。':rebookNext?'首次复核未确认，正在核对空闲并尝试一次补约。':waiting?`${newFlow?'补约后即时复核':'首次复核'}未确认：${detail}；将在${this.intervalText()}后${newFlow?'最终':'再次'}复核。`:manualRequired?`${newFlow?'最终':'再次'}复核失败：${detail}。已停止自动复核，请你自主复核。`:`本次复核未确认：${detail}；可手动再查或打开网页。`;
+    let message = `本次复核未确认：${detail}。可重新核对或打开网页。`;
+    if (match) message = '复核确认该设备时段已有本团队的预约。';
+    else if (knownFailure) message = `预约失败：${detail}。`;
+    else if (rebookNext) message = `首次复核：${detail}。将重新核对时段空闲后补约一次。`;
+    else if (waiting) message = `${newFlow?'补约后即时复核':'首次复核'}：${detail}。将在${this.intervalText()}后${newFlow?'最终':'再次'}复核。`;
+    else if (manualRequired) {
+      const reason = priorConfirmation && ['free','occupied'].includes(outcome) ? `最新日历与此前的预约回执不一致。${detail}` : detail;
+      message = `无法确认预约结果：${reason}。自动复核已结束，请自主复核。`;
+    }
     const history=[...(base.history||[]),{stage,automatic,startedAt,checkedAt,durationMs:checkedAt-startedAt,outcome:match?'verified':outcome,message}].slice(-30);
     const review={...base,state:match?'verified':waiting?'waiting':'failed',stage:nextStage,automatic,attempts:(base.attempts||0)+1,autoAttempts,manualRequired,notice:waiting&&!rebookNext?'retry_scheduled':manualRequired?'manual_required':undefined,startedAt,checkedAt,durationMs:checkedAt-startedAt,history,message,nextAt:waiting?(rebookNext?checkedAt:checkedAt+this.intervalMs()):null};
+    review.outcome = match ? 'verified' : knownFailure ? 'not_booked' : 'unconfirmed';
     if(stage==='immediate')review.firstCheckedAt=checkedAt;if(stage==='post_rebook')review.postRebookCheckedAt=checkedAt;if(stage==='delayed')review.delayedCheckedAt=checkedAt;
     if(waiting&&!rebookNext)Object.assign(review,{scheduledFrom:checkedAt,intervalSeconds:this.intervalMs()/1000,intervalMinutes:this.intervalMs()/60000});
     let patch={review};if(match){patch={...patch,status:base.rebooking?.outcome==='created'?'success':'already_exists',reservationId:match.id,recheckedAt:checkedAt,message};if(base.rebooking?.outcome==='created')Object.assign(patch,{confirmedAt:checkedAt,verifiedAt:new Date(checkedAt).toISOString(),confirmationDelayMs:checkedAt-job.releaseAt,submissionToConfirmationMs:checkedAt-base.rebooking.submittedAt});}
+    if (knownFailure) Object.assign(patch, { status: 'failed', message, originalFailureMessage: job.originalFailureMessage || job.message });
     if(match&&job.manualRebooking?.requestId===base.rebooking?.attemptId)patch.manualRebooking={...job.manualRebooking,state:'already_exists',confirmedAt:checkedAt,finishedAt:checkedAt,reservationId:match.id,message};
     this.store.job(job,patch);return {verified:Boolean(match),manualRequired,message};
   }
-  run(id, action) {
+  run(id, action, accountId) {
     if (this.closed) return Promise.reject(new Error('程序正在退出'));
     if (this.pending.has(id)) return this.pending.get(id);
-    const promise = Promise.resolve().then(action).finally(() => this.pending.delete(id));
+    const promise = Promise.resolve().then(action).finally(() => {
+      this.pending.delete(id);
+      this.pendingAccounts.delete(id);
+    });
+    if (accountId) this.pendingAccounts.set(id, accountId);
     this.pending.set(id,promise); return promise;
   }
   async session(target, visible) {
@@ -122,10 +172,35 @@ class Reviews {
     if(this.closed)throw new Error('程序正在退出');entry ||= await this.session(target,false);
     const page=entry.page,href=await page.locator('a.user').getAttribute('href'),userId=href?.match(/index[.](\d+)/)?.[1];if(!userId)throw new Error('无法确认登录身份，未更新预约结果');
     if(entry.userId&&userId!==entry.userId)throw new Error('登录身份已变化，未更新预约结果');
-    const identity=require('./site-identity.cjs');identity.recordIdentity(this.store,target.account.id,userId,target.account);entry.userId=userId;
-    const plan=reviewPlan(target.job),readAt=this.clock(),rows=await this.components(page,plan.weekStart),match=identity.coveringOurs(rows,plan,[userId,...identity.knownIdentities(this.store).map(a=>a.profileId)],this.store.data.config.teamMembers||[]);
+    const { job, account } = target;
+    const known = identity.knownIdentities(this.store);
+    const expected = known.find(a => a.accountId === account.id);
+    if ((expected && expected.profileId !== userId) || !identity.recordIdentity(this.store, account.id, userId, account)) {
+      throw new Error('当前登录身份与核对账号不一致，无法核实预约结果');
+    }
+    entry.userId=userId;
+    const original = this.store.data.siteIdentities?.[job.accountId];
+    const originalProfileId = job.accountUsername && original?.username === job.accountUsername ? original.profileId : null;
+    const profileIds = new Set([userId, ...known.map(a => a.profileId), ...(originalProfileId ? [originalProfileId] : [])]);
+    const team = this.store.data.config.teamMembers || [];
+    const plan=reviewPlan(job),readAt=this.clock(),rows=await this.components(page,plan.weekStart);
+    const match=identity.coveringOurs(rows,plan,[...profileIds],team);
     if(match){try{this.onCalendar?.(target.job,{components:rows,weekStart:plan.weekStart,readAt,checkedAt:this.clock()});}catch{}}
-    return{entry,match};
+    if (match) return { entry, match };
+    if (rows.some(row => !Number.isSafeInteger(Number(row.dtStart)) || !Number.isSafeInteger(normalizedEnd(row)) || normalizedEnd(row) <= Number(row.dtStart))) {
+      return { entry, match, outcome: 'unclear', detail: '网站日历返回的时段数据不完整' };
+    }
+    const { conflicts } = assessComponents(rows, plan, userId);
+    if (!conflicts.length) return { entry, match, outcome: 'free', detail: '网站日历显示该时段空闲，未查到预约' };
+    const knownAccounts = known.length + (expected ? 0 : 1) === this.store.data.accounts.length;
+    if (knownAccounts && (account.id === job.accountId || originalProfileId || known.some(a => a.accountId === job.accountId)) &&
+        conflicts.every(row => {
+          const owner = identity.oneOwner(row.content);
+          return owner && !profileIds.has(owner) && !identity.teamMatch(row.content, team);
+        })) {
+      return { entry, match, outcome: 'occupied', detail: '网站显示该时段已被非团队账号占用' };
+    }
+    return { entry, match, outcome: 'unclear', detail: '网站显示时段有重叠预约，账号归属或覆盖范围仍需确认' };
   }
   rebookGate(target) {
     const {job,account}=target,config=this.store.data.config,now=this.clock(),plan=reviewPlan(job);
@@ -165,28 +240,29 @@ class Reviews {
   async afterFirst(target,entry,automatic) {
     entry=await this.attemptRebooking(target,entry);const job=this.store.data.jobs[target.job.id],startedAt=this.clock();
     this.store.job(job,{review:{...job.review,state:'checking',stage:'post_rebook',inFlightStage:'post_rebook',startedAt,nextAt:startedAt,notice:undefined,message:'补约处理后立即复核原设备和原时段'}});
-    try{const result=await this.query(target,entry);return this.finish(job,result.match,'未查到匹配预约',automatic,'post_rebook',startedAt);}
+    try{const result=await this.query(target,entry);return this.finish(job,result.match,result.detail||'未查到匹配预约',automatic,'post_rebook',startedAt,result.outcome);}
     catch(error){return this.finish(job,null,safeError(error),automatic,'post_rebook',startedAt,'error');}
   }
   async recheck(id, automatic = false) {
     if(this.batchRebooking.active)throw new Error('批量重新预约正在处理，请等待完成或停止后再操作');
+    const replacement = this.replacementReviewAccount(this.store.data.jobs[id]);
     return this.run(id,async()=>{
-      const current=this.store.data.jobs[id];if(current)this.observe(current);const target=this.target(id),job=target.job;
+      const current=this.store.data.jobs[id];if(current)this.observe(current);const target=this.target(id,replacement),job=target.job;
       if(['success','already_exists'].includes(job.status))return{verified:true,message:'该预约已经确认，无需再次核对'};
       const limit=job.review?.protocol===3?3:2;if(automatic&&(job.review?.autoAttempts||0)>=limit)return{verified:false,manualRequired:true,message:'自动复核已结束，请自主复核。'};
-    if(!this.canRun(job)||this.otherAccountBusy(target.account.id,id))throw new Error('该账号正在准备或执行预约，请稍后核对');if(this.sessions.has(id))throw new Error('该记录的核对网页已打开，请关闭后再由程序核对');
+      if(!this.canRun({...job,accountId:target.account.id})||this.otherAccountBusy(target.account.id,id))throw new Error('该账号正在准备或执行预约，请稍后核对');if(this.sessions.has(id))throw new Error('该记录的核对网页已打开，请关闭后再由程序核对');
       const stage=job.status==='needs_review'&&job.review?.protocol>=2&&job.review.stage!=='finished'?job.review.stage:'manual',startedAt=this.clock();let entry;
       try{
         if(stage==='rebook')return await this.afterFirst(target,entry,automatic);
         this.store.job(job,{review:{...job.review,state:'checking',startedAt,automatic,inFlightStage:stage}});
         let match=null,detail='未查到匹配预约',outcome='not_found';
-        try{const result=await this.query(target);entry=result.entry;match=result.match;}
+        try{const result=await this.query(target);entry=result.entry;match=result.match;detail=result.detail||detail;outcome=result.outcome||outcome;}
         catch(error){detail=safeError(error);outcome='error';const diagnosticId=await captureFailure(this.root,job,'recheck',error,this.sessions.get(id)?.page).catch(()=>undefined);if(diagnosticId)this.store.job(job,{diagnosticId});}
         const result=this.finish(job,match,detail,automatic,stage,startedAt,outcome);
         if(!match&&stage==='immediate'&&job.review?.protocol===3)return await this.afterFirst(target,entry,automatic);
         return result;
       }finally{const active=this.sessions.get(id);this.sessions.delete(id);await active?.browser.close().catch(()=>{});}
-    });
+    },replacement?.id);
   }
   async openWebsite(id) {
     if(this.batchRebooking.active)throw new Error('批量重新预约正在处理，请等待完成或停止后再打开网页');

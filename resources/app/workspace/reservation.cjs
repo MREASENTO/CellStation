@@ -37,6 +37,12 @@ function websiteRejection(message, saveRejected = false) {
   return error;
 }
 
+function isExplicitSaveRejection(message) {
+  return isOpeningRejection(message) ||
+    /占用|冲突|禁止|无权限|没有.{0,12}权限|权限不足|不能预约|无.{0,8}预约资格|已过期/.test(message) ||
+    /(?:达到|超出|超过).{0,12}(?:预约|配额|额度|上限|限制)|(?:预约|配额|额度).{0,16}(?:已满|用完|上限)|账号.{0,8}(?:锁定|禁用|停用)/.test(message);
+}
+
 async function hasBookingServerConnectionFailure(page, dialogs) {
   const message = /^连接预约服务器失败\s*[,，]\s*请稍后再试\s*[!！。]?$/;
   const waiting = dialogs.filter({ has: page.getByText('预约等待', { exact: true }) });
@@ -211,7 +217,7 @@ async function commitBooking(page, request, options = {}) {
       match = assessComponents(components, plan, assessment.userId).duplicate;
       if (match) break;
       // Require an explicit response and a fresh readback before repeating a save.
-      if (saveResponseOk && (isOpeningRejection(websiteAlert) || /占用|冲突|禁止|无权限|权限不足|不能预约|已过期/.test(websiteAlert))) {
+      if (saveResponseOk && isExplicitSaveRejection(websiteAlert)) {
         throw websiteRejection(websiteAlert, true);
       }
       if (i < waits.length) await page.waitForTimeout(waits[i]);
