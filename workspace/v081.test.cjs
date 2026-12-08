@@ -26,14 +26,18 @@ test('single window can rerandomize across spare accounts; single combination is
   const one = await fixture(1), only = one.store.assignmentView(date), unchanged = one.store.rerandomize(date, only.revision, now);
   assert.equal(unchanged.changed, false); assert.match(unchanged.message, /只有一种/); assert.deepEqual(unchanged.mapping, only.mapping);
 });
-test('manual account selection swaps assignments without duplication and supports an unused enabled account', async () => {
-  const f = await fixture(3), first = f.store.assignmentView(date), a = first.mapping.w1, b = first.mapping.w2;
-  let changed = f.store.setAssignment(date, 'w1', b, first.revision, now); assert.equal(changed.mapping.w1, b); assert.equal(changed.mapping.w2, a);
+test('manual account selection updates one window and can reuse an assigned account', async () => {
+  const f = await fixture(3), first = f.store.assignmentView(date), b = first.mapping.w2;
+  f.store.data.bindings[date+'|w2'] = b;
+  let changed = f.store.setAssignment(date, 'w1', b, first.revision, now);
+  assert.equal(changed.mapping.w1, b); assert.equal(changed.mapping.w2, b);
+  assert.equal(changed.mapping.w3, first.mapping.w3);
+  assert.equal(f.store.data.bindings[date+'|w2'], b);
   f.store.setWindows(WINDOWS.map(w => ({ id: w.id, enabled: w.id === 'w1' })));
   changed = f.store.assignmentView(date); const spare = f.store.accounts().find(x => x.id !== changed.mapping.w1);
   const selected = f.store.setAssignment(date, 'w1', spare.id, changed.revision, now); assert.equal(selected.mapping.w1, spare.id); assert.equal(Object.keys(selected.mapping).length, 1);
 });
-test('moving to an unused time changes only that target date and actual plan; moving onto an occupied window swaps accounts', async () => {
+test('moving to an unused time changes only that date; assigning onto an enabled window preserves the source', async () => {
   const f = await fixture(2), first = f.store.assignmentView(date), a = first.mapping.w1, b = first.mapping.w2, otherDate = structuredClone(f.store.assignment('2026-10-30'));
   const moved = f.store.moveAssignment(date, 'w1', 'w5', first.revision, now);
   assert.equal(moved.customWindows, true); assert.deepEqual(moved.windows.filter(w => w.enabled).map(w => w.id), ['w2', 'w5']);
@@ -42,14 +46,15 @@ test('moving to an unused time changes only that target date and actual plan; mo
   assert.deepEqual(windowsFor(f.store.data.config, '2026-10-30'), f.store.data.config.windows);
   const sc = new Scheduler(f.store, {}, () => now); const plan = sc.plan(1); assert.equal(plan.length, 8); assert.ok(!plan.some(j => j.windowId === 'w1'));
   assert.ok(plan.filter(j => j.windowId === 'w5').every(j => j.accountId === a)); assert.equal(f.op.summary(date).pending, 8);
-  const swapped = f.store.moveAssignment(date, 'w2', 'w5', moved.revision, now); assert.equal(swapped.mapping.w2, a); assert.equal(swapped.mapping.w5, b);
-  assert.deepEqual(swapped.windows, moved.windows); assert.deepEqual(f.store.assignment('2026-10-30'), otherDate);
+  const reassigned = f.store.moveAssignment(date, 'w2', 'w5', moved.revision, now);
+  assert.equal(reassigned.mapping.w2, b); assert.equal(reassigned.mapping.w5, b);
+  assert.deepEqual(reassigned.windows, moved.windows); assert.deepEqual(f.store.assignment('2026-10-30'), otherDate);
 });
 test('prepared windows remain manually editable; actual concurrent edits still reject stale views', async () => {
   const f = await fixture(3), first = f.store.assignmentView(date);
   f.store.data.bindings[date + '|w1'] = first.mapping.w1;
   let changed = f.store.setAssignment(date, 'w1', first.mapping.w2, first.revision, now);
-  assert.equal(changed.mapping.w1, first.mapping.w2); assert.equal(changed.mapping.w2, first.mapping.w1);
+  assert.equal(changed.mapping.w1, first.mapping.w2); assert.equal(changed.mapping.w2, first.mapping.w2);
   assert.equal(Object.keys(f.store.lockedAssignments(date)).length, 0);
   assert.throws(() => f.store.moveAssignment(date, 'w1', 'w5', first.revision, now), /分配已变化/);
   for (const w of ['w1', 'w2', 'w3']) f.store.data.bindings[date + '|' + w] = changed.mapping[w];
@@ -76,10 +81,85 @@ test('scheduler executes the moved evening slot exactly once and every later hal
   clock = Date.parse('2026-10-22T19:00:00+08:00'); await sc.tick(); await sc.idle(); await sc.tick(); await sc.idle(); assert.equal(committed.length, 1);
   assert.ok(sc.plan(1).every(j => j.accountId === prepared[0].accountId && j.windowId === 'w5'));
 });
+test('one enabled account can execute every half-hour appointment in two manually assigned windows', async () => {
+  const f = await fixture(1);
+  f.store.data.config.catchUpEnabled = false;
+  f.store.setWindows(WINDOWS.map(w => ({ id:w.id, enabled:['w1', 'w2'].includes(w.id) })));
+  const accountId = f.store.accounts()[0].id;
+  const random = f.store.assignmentView(date);
+  const empty = random.windows.find(w => w.enabled && !random.mapping[w.id]);
+  const manual = f.store.setAssignment(date, empty.id, accountId, random.revision, now);
+  assert.deepEqual(manual.mapping, { w1:accountId, w2:accountId });
+  let current = now;
+  const saved = [];
+  const scheduler = new Scheduler(f.store, {
+    prepare:async () => ({}),
+    commit:async (job, before) => {
+      before();
+      saved.push(job);
+      return { status:'created', reservationId:job.id };
+    },
+    releaseSession:async () => {},
+  }, () => current);
+  f.store.setEnabled(true, current);
+  const jobs = scheduler.plan(1);
+  assert.equal(jobs.length, 8);
+  const tick = async () => { await scheduler.tick(); await scheduler.idle(); };
+  for (const job of jobs) {
+    current = job.releaseAt - 90000;
+    await tick();
+    current = job.releaseAt;
+    await tick();
+  }
+  assert.deepEqual(saved.map(job => job.id), jobs.map(job => job.id));
+  assert.ok(saved.every(job => job.accountId === accountId));
+  assert.equal(f.op.summary(date).assignedWindows, 2);
+  const rerolled = f.store.rerandomize(date, f.store.assignmentView(date).revision, current);
+  assert.deepEqual(Object.values(rerolled.mapping).filter(Boolean), [accountId]);
+  assert.deepEqual(f.store.assignment(date), rerolled.mapping);
+});
+test('manual choices persist through account availability changes and do not requeue unedited windows', async () => {
+  const f = await fixture(2);
+  const first = f.store.assignmentView(date);
+  const account = f.store.accounts().find(a => a.id === first.mapping.w2);
+  const otherDate = structuredClone(f.store.assignment('2026-10-30'));
+  const scheduler = new Scheduler(f.store, {}, () => now);
+  const unrelated = { ...scheduler.plan(1).find(j => j.windowId === 'w2'), accountId:first.mapping.w1 };
+  f.store.setAssignment(date, 'w1', account.id, first.revision, now);
+  assert.equal(f.store.replacementAssignment(unrelated), null);
+  assert.deepEqual(f.store.assignment('2026-10-30'), otherDate);
+  await f.store.saveAccount({ id:account.id, enabled:false });
+  assert.deepEqual(f.store.assignment(date), { w1:account.id, w2:account.id });
+  assert.equal(scheduler.plan(1).length, 0);
+  await f.store.saveAccount({ id:account.id, enabled:true });
+  const reloaded = new ManagerStore(path.dirname(f.store.file), vault);
+  assert.deepEqual(reloaded.assignment(date), { w1:account.id, w2:account.id });
+  assert.equal(new Scheduler(reloaded, {}, () => now).plan(1).length, 8);
+});
+test('restoring without a manual plan gives each account only one random window despite old manual bindings', async () => {
+  const f = await fixture(1);
+  f.store.setWindows(WINDOWS.map(w => ({ id:w.id, enabled:['w1', 'w2'].includes(w.id) })));
+  const [account] = f.store.accounts();
+  const first = f.store.assignmentView(date);
+  const reroll = f.store.rerandomize(date, first.revision, now);
+  assert.equal(reroll.mapping.w2, account.id);
+  assert.ok(f.op.summary(date).rows.filter(row => row.windowId === 'w1').every(row => row.accountLabel === '未分配账号'));
+  f.store.setAssignment(date, 'w1', account.id, reroll.revision, now);
+  f.store.data.bindings[date+'|w1'] = account.id;
+  f.store.data.bindings[date+'|w2'] = account.id;
+  const backup = JSON.parse(fs.readFileSync(f.op.backup().file));
+  delete backup.assignmentPlans;
+  f.op.restore((await f.op.previewRestore(backup)).token);
+  const restored = f.store.assignmentView(date);
+  assert.equal(restored.mode, 'auto');
+  assert.deepEqual(Object.values(restored.mapping).filter(Boolean), [account.id]);
+  assert.equal(new Scheduler(f.store, {}, () => now).plan(1).length, 4);
+});
 test('backup v3 restores date-specific windows and manual mappings by username with newly allocated local ids; v2 remains readable', async () => {
   const source = await fixture(2); let first = source.store.assignmentView(date); source.store.moveAssignment(date, 'w1', 'w5', first.revision, now);
   first = source.store.assignmentView(date); source.store.setAssignment(date, 'w5', first.mapping.w2, first.revision, now);
   const backup = JSON.parse(fs.readFileSync(source.op.backup().file)); assert.equal(backup.version, 3); assert.ok(backup.dateWindows[date]); assert.ok(backup.assignmentPlans[date]);
+  assert.equal(backup.assignmentPlans[date].mapping.w2, backup.assignmentPlans[date].mapping.w5);
   const target = await fixture(0), preview = await target.op.previewRestore(backup); assert.equal(preview.customDates, 1); assert.equal(preview.assignmentDays, 1); assert.equal(preview.dateDetails[0].accounts.length, 2);
   target.op.restore(preview.token); const restored = target.store.assignmentView(date);
   assert.deepEqual(restored.windows, source.store.assignmentView(date).windows);
@@ -95,16 +175,23 @@ test('invalid dates, disabled accounts, duplicate backup mappings and stale back
   assert.throws(() => f.store.moveAssignment(date, 'w1', 'w9', first.revision, now), /有效/);
   const backup = JSON.parse(fs.readFileSync(f.op.backup().file)), preview = await f.op.previewRestore(backup);
   f.store.rerandomize(date, first.revision, now); assert.throws(() => f.op.restore(preview.token), /配置变化/);
-  backup.assignmentPlans = { [date]: { mode: 'manual', mapping: { w1: backup.accounts[0].username, w2: backup.accounts[0].username } } };
+  backup.assignmentPlans = { [date]: { mode: 'random', mapping: { w1: backup.accounts[0].username, w2: backup.accounts[0].username } } };
   await assert.rejects(f.op.previewRestore(backup), /重复账号/);
   backup.assignmentPlans = {}; backup.dateWindows = { '2026-02-30': WINDOWS.map(w => ({ id: w.id, enabled: false })) };
   await assert.rejects(f.op.previewRestore(backup), /无效日期/);
 });
-test('date-specific windows with too few accounts block startup even when daily defaults are valid', async () => {
+test('date-specific manual assignments can cover two windows after the other account is disabled', async () => {
   const f = await fixture(2); let current = f.store.assignmentView(date); f.store.moveAssignment(date, 'w1', 'w5', current.revision, now);
+  current = f.store.assignmentView(date);
+  const [active, spare] = f.store.accounts();
+  current = f.store.setAssignment(date, 'w2', active.id, current.revision, now);
+  f.store.setAssignment(date, 'w5', active.id, current.revision, now);
   f.store.setWindows(WINDOWS.map(w => ({ id: w.id, enabled: w.id === 'w1' })));
-  await f.store.saveAccount({ id: f.store.accounts()[1].id, enabled: false });
-  assert.throws(() => f.store.setEnabled(true, now), /2026-10-29 单日配置/);
+  await f.store.saveAccount({ id: spare.id, enabled: false });
+  assert.doesNotThrow(() => f.store.setEnabled(true, now));
+  assert.deepEqual(f.store.assignment(date), { w2:active.id, w5:active.id });
+  assert.equal(f.op.summary(date).assignedWindows, 2);
+  assert.equal(f.op.summary(date).byAccount[0].plannedMinutes, 240);
 });
 test('assignment APIs enforce CSRF and revisions while allowing changes during other active work; simulation reflects moved slots', async () => {
   const f = await fixture(2), app = await createManager({ directory: path.dirname(f.store.file), operationsRoot: f.root, port: 0, runScheduler: false, vault, clock: () => now, workerFactory: () => ({ close: async () => {} }) });
@@ -116,6 +203,12 @@ test('assignment APIs enforce CSRF and revisions while allowing changes during o
     const moved = await call('assignments/move', { date, fromId: 'w1', toId: 'w5', revision: first.revision }); assert.equal(moved.status, 200);
     const stale = await call('assignments/randomize', { date, revision: first.revision }); assert.equal(stale.status, 400);
     const simulation = await call('simulate', { date }); assert.equal(simulation.body.assigned, 8); assert.ok(simulation.body.jobs.filter(j => j.available).every(j => ['w2', 'w5'].includes(j.windowId)));
+    const edit = await call('assignments/account', { date, windowId:'w5', accountId:moved.body.mapping.w2, revision:moved.body.revision });
+    assert.equal(edit.status, 200);
+    assert.equal(edit.body.mapping.w2, moved.body.mapping.w2);
+    const updated = await call('simulate', { date });
+    assert.equal(updated.body.assigned, 8);
+    assert.ok(updated.body.jobs.filter(j => j.available).every(j => j.accountId === moved.body.mapping.w2));
     assert.equal((await call('assignments/randomize', { date })).status, 400);
   } finally { app.scheduler.busy.clear(); await app.close(); }
 });

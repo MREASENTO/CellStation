@@ -58,10 +58,8 @@ function validateDateWindows(value) {
 }
 function validateSelection(config, accounts) {
   validateWindows(config.windows, accounts);
-  const count = config.windows.filter(w => w.enabled).length, available = accounts.filter(a => a.enabled).length;
-  if (!available) throw new Error('请先启用至少一个账号');
-  if (!count) throw new Error('请在“时段与随机分配”勾选至少一个预约窗口');
-  if (count > available) throw new Error(`已选${count}个窗口，但只有${available}个启用账号；请取消多余窗口或启用更多账号`);
+  if (!accounts.some(a => a.enabled)) throw new Error('请先启用至少一个账号');
+  if (!config.windows.some(w => w.enabled)) throw new Error('请在“时段与分配”勾选至少一个预约窗口');
 }
 function validateSchedules(config, accounts, now = Date.now()) {
   const devices=require('./equipment.cjs').equipmentList(config),hasCustom=devices.some(e=>e.bookingSchedule?.windows);

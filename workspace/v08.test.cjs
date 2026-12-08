@@ -35,11 +35,19 @@ test('three nonconsecutive windows receive different accounts; unused accounts r
   f.store.setWindows(windows('w4')); mapping = f.store.assignment('2026-10-30', () => 0);
   assert.equal(Object.keys(mapping).length, 1); assert.notEqual(mapping.w4, f.store.accounts()[0].id);
 });
-test('selection cannot exceed enabled accounts; empty selection and later account shortage block start', async () => {
-  const f = await fixture(2); assert.throws(() => f.store.setWindows(windows('w1', 'w3', 'w5')), /最多选择2/);
+test('extra windows can be selected with a small account pool; empty windows or accounts still block start', async () => {
+  const f = await fixture(2);
+  f.store.setWindows(windows('w1', 'w3', 'w5'));
+  assert.equal(Object.values(f.store.assignment('2026-10-29')).filter(Boolean).length, 2);
   f.store.setWindows(windows()); assert.throws(() => f.store.setEnabled(true), /至少一个预约窗口/);
   f.store.setWindows(windows('w3', 'w5')); await f.store.saveAccount({ id: f.store.accounts()[1].id, enabled: false });
-  assert.deepEqual(f.store.data.config.windows, windows('w3', 'w5')); assert.throws(() => f.store.setEnabled(true), /已选2个窗口/);
+  assert.deepEqual(f.store.data.config.windows, windows('w3', 'w5'));
+  assert.doesNotThrow(() => f.store.setEnabled(true));
+  const mapping = f.store.assignment('2026-10-29');
+  assert.deepEqual(Object.values(mapping).filter(Boolean), [f.store.accounts()[0].id]);
+  f.store.setEnabled(false);
+  await f.store.saveAccount({ id: f.store.accounts()[0].id, enabled: false });
+  assert.throws(() => f.store.setEnabled(true), /至少一个账号/);
 });
 test('changing selected windows while a job is prepared preserves its snapshot and same-day account lock', async () => {
   const f = await fixture(); let now = Date.parse('2026-10-22T08:58:30+08:00'); const saved = [];

@@ -1,5 +1,5 @@
 'use strict';
-const { generateJobs, windowsFor, shanghaiDate, addDays } = require('./schedule-logic.cjs');
+const { generateJobs, assignmentWindows, shanghaiDate, addDays } = require('./schedule-logic.cjs');
 const { recorder } = require('./timeline.cjs');
 const { slotKey, equipmentList, equipmentJobAllowed } = require('./equipment.cjs');
 const { safeError } = require('./support-files.cjs');
@@ -32,7 +32,7 @@ class Scheduler {
       const record = existing.get(slotKey(job)) || this.store.data.jobs[this.store.data.equipmentReplacements?.[slotKey(job)]];
       if (record && record.id !== job.id) return { ...job, ...record, equipment: record.equipment || require('./equipment.cjs').defaultEquipment() };
       const mapping = this.store.assignment(job.date);
-      const lockedId = this.store.data.bindings[`${job.date}|${job.windowId}`] || mapping[job.windowId];
+      const lockedId = mapping[job.windowId];
       if (!lockedId) return { ...job, accountId: null, accountOwner: '', accountLabel: '未分配账号', available: false };
       const account = accounts.find(a => a.id === lockedId);
       const window = require('./equipment.cjs').effectiveWindows(this.store.data.config,job.date,job.equipment).find(w => w.id === job.windowId);
@@ -218,8 +218,7 @@ class Scheduler {
     if (this.snapshots.has(job.id)) return this.snapshots.get(job.id);
     const task = { ...job };
     task.accountUsername ||= this.store.data.accounts.find(a=>a.id===job.accountId)?.username;
-    const plan = this.store.data.dailyAssignments[job.date];
-    task.accountAssignmentRevision ??= plan?.selectionRevision ?? plan?.manualRevision ?? 0;
+    task.accountAssignmentRevision ??= this.store.assignmentRevisionFor(job.date, job.windowId);
     const account = this.store.data.accounts.find(a => a.id === job.accountId);
     if (!account) throw new Error('账号不存在');
     Object.defineProperty(task, 'runtime', { value: { config: structuredClone(this.store.data.config), account: structuredClone(account), manualRevision: this.store.data.dailyAssignments[job.date]?.manualRevision || 0 } });
@@ -259,12 +258,16 @@ class Scheduler {
   }
   async prepare(job) {
     job = this.snapshot(job);
-    const otherWindow = Object.entries(this.store.data.bindings).some(([key, accountId]) => key.startsWith(job.date + '|') && key !== `${job.date}|${job.windowId}` && require('./schedule-logic.cjs').assignmentWindows(this.store.data.config,job.date).some(w=>w.id===key.split('|')[1]&&w.enabled) && accountId === job.accountId);
-    if (otherWindow) {
+    const locks = this.store.lockedAssignments(job.date);
+    const otherWindow = assignmentWindows(this.store.data.config, job.date).some(window =>
+      window.enabled && window.id !== job.windowId && locks[window.id] === job.accountId);
+    const manualChoice = this.store.data.dailyAssignments[job.date]?.mode === 'manual' &&
+      this.store.assignment(job.date)[job.windowId] === job.accountId;
+    if (otherWindow && !manualChoice) {
       this.recordPreparationFailure(job, new Error('该账号当天已锁定另一个两小时窗口，未跨窗口加约'));
       return;
     }
-    this.store.data.bindings[`${job.date}|${job.windowId}`] ||= job.accountId;
+    this.store.data.bindings[`${job.date}|${job.windowId}`] = locks[job.windowId] || job.accountId;
     const attempts = (this.store.data.jobs[job.id]?.prepareAttempts || 0) + 1;
     this.store.job(job, { ...job, status: 'preparing', prewarmIssue: null, prepareAttempts: attempts, message: `正在登录并定位预约页面（第${attempts}次准备）` });
     try {

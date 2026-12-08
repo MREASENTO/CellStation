@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { defaults, WINDOWS, generateJobs, addDays, shanghaiDate, validDate, windowsFor, validateSchedules, validateDateWindows, validateWindows, validateExclusions, validateRetryPolicy, validateReviewPolicy } = require('./schedule-logic.cjs');
+const { defaults, WINDOWS, assignmentWindows, generateJobs, addDays, shanghaiDate, validDate, validateSchedules, validateDateWindows, validateWindows, validateExclusions, validateRetryPolicy, validateReviewPolicy } = require('./schedule-logic.cjs');
 const { recognizeCaptcha } = require('./ocr.cjs');
 const { archiveDiagnostics, safeError } = require('./support-files.cjs');
 const { Retention, validateRetention } = require('./retention.cjs');
@@ -126,12 +126,16 @@ class Operations {
     if (!validDate(date)) throw new Error('目标日期无效');
     const mapping = this.store.assignment(date);
     const accounts = this.store.accounts();
+    const assignedWindows = new Set();
     const rows = generateJobs(this.store.data.config, accounts, addDays(date, -7), 1, true).map(job => {
-      const id = this.store.data.bindings[`${date}|${job.windowId}`] || mapping[job.windowId] || null;
+      const id = mapping[job.windowId] || null;
       const account = accounts.find(a => a.id === id);
       const record = this.store.data.jobs[job.id] || Object.values(this.store.data.jobs).find(r => require('./equipment.cjs').slotKey(r) === require('./equipment.cjs').slotKey(job));
       const historical = record && FINAL.has(record.status);
-      return { ...job, accountId: id, accountLabel: account?.owner || account?.username || job.accountLabel, accountOwner: record ? record.accountOwner || '' : account?.owner || '', ...record, status: historical ? record.status : job.skipped ? 'skipped' : record?.status || (job.equipmentEnabled && job.selected && account?.enabled && !job.skipped ? 'planned' : 'disabled'), message: historical ? record.message || '' : job.skipped ? job.skipReason : record?.message || '' };
+      const available = Boolean(job.equipmentEnabled && job.selected && account?.enabled && !job.skipped);
+      if (available) assignedWindows.add(job.windowId);
+      const accountLabel = account?.owner || account?.username || (id ? '账号不可用' : '未分配账号');
+      return { ...job, accountId: id, accountLabel, accountOwner: record ? record.accountOwner || '' : account?.owner || '', ...record, status: historical ? record.status : job.skipped ? 'skipped' : record?.status || (available ? 'planned' : 'disabled'), message: historical ? record.message || '' : job.skipped ? job.skipReason : record?.message || '' };
     });
     const count = status => rows.filter(row => row.status === status).length;
     for (const record of Object.values(this.store.data.jobs)) if (record.date === date && FINAL.has(record.status) && !rows.some(row => row.id === record.id)) rows.push({ ...record, historicalOnly: true });
@@ -139,7 +143,7 @@ class Operations {
       const list = rows.filter(row => row.accountId === id); const confirmed = list.filter(row => ['success', 'already_exists'].includes(row.status)).length;
       return { accountId: id, accountLabel: list[0].accountLabel, accountOwner: list[0].accountOwner || '', plannedMinutes: list.filter(row => !['skipped', 'disabled'].includes(row.status)).length * 30, confirmedMinutes: confirmed * 30, confirmedHours: confirmed / 2 };
     });
-    return { date, releaseDate: addDays(date, -7), generatedAt: new Date(this.clock()).toISOString(), planBasis: '计划按当前配置显示；历史结果保留实际执行记录', total: rows.length, success: count('success'), alreadyExists: count('already_exists'), failed: rows.filter(r=>r.status==='failed'&&!['waiting','running'].includes(r.recovery?.state)).length, recovering: rows.filter(r=>['waiting','running'].includes(r.recovery?.state)).length, uncertain: count('needs_review'), missed: count('missed'), skipped: count('skipped'), disabled: count('disabled'), pending: rows.filter(row => !FINAL.has(row.status) && !['skipped', 'disabled'].includes(row.status)).length, rows, byAccount };
+    return { date, releaseDate: addDays(date, -7), generatedAt: new Date(this.clock()).toISOString(), planBasis: '计划按当前配置显示；历史结果保留实际执行记录', total: rows.length, assignedWindows: assignedWindows.size, success: count('success'), alreadyExists: count('already_exists'), failed: rows.filter(r=>r.status==='failed'&&!['waiting','running'].includes(r.recovery?.state)).length, recovering: rows.filter(r=>['waiting','running'].includes(r.recovery?.state)).length, uncertain: count('needs_review'), missed: count('missed'), skipped: count('skipped'), disabled: count('disabled'), pending: rows.filter(row => !FINAL.has(row.status) && !['skipped', 'disabled'].includes(row.status)).length, rows, byAccount };
   }
   exportSummary(date, automatic = false) {
     const report = this.summary(date);
@@ -199,11 +203,13 @@ class Operations {
     if (!rawPlans || typeof rawPlans !== 'object' || Array.isArray(rawPlans) || Object.keys(rawPlans).length > 366) throw new Error('备份中的单日分配配置无效');
     for (const [date, source] of Object.entries(rawPlans)) {
       if (!validDate(date) || !source || !['manual', 'random'].includes(source.mode) || !source.mapping || typeof source.mapping !== 'object' || Array.isArray(source.mapping) || Object.keys(source.mapping).length > 5) throw new Error('备份中的单日分配日期或字段无效');
-      const mapping = {}, used = new Set(), selected = require('./schedule-logic.cjs').assignmentWindows({windows,dateWindows,equipments},date);
+      const mapping = {}, used = new Set(), selected = assignmentWindows({windows,dateWindows,equipments},date);
       for (const [windowId, username] of Object.entries(source.mapping)) {
         const account = merged.find(a => a.username === username);
-        if (!selected.some(w => w.id === windowId && w.enabled) || !account || used.has(account.id)) throw new Error('备份中的单日分配有重复账号或无效窗口');
-        used.add(account.id); if (account.enabled && account.passwordCipher) mapping[windowId] = account.id;
+        if (!selected.some(w => w.id === windowId && w.enabled) || !account) throw new Error('备份中的单日分配账号或窗口无效');
+        if (source.mode === 'random' && used.has(account.id)) throw new Error('备份中的随机分配有重复账号');
+        used.add(account.id);
+        if (source.mode === 'manual' || account.enabled && account.passwordCipher) mapping[windowId] = account.id;
       }
       assignmentPlans[date] = { mode: source.mode, mapping };
     }
@@ -211,7 +217,7 @@ class Operations {
     const token = crypto.randomBytes(16).toString('hex');
     this.restorePlan = { token, expires: this.clock() + 600000, signature: this.signature(), accounts: merged, windows, exclusions, teamMembers, retryPolicy, reviewPolicy, autoActivationPolicy, reviewRebookEnabled, catchUpEnabled, personalAccountId, equipment, equipments, theme, retentionPolicy, dateWindows, assignmentPlans, importedAccounts: sanitized.length, needsPassword: sanitized.filter(a => !a.passwordCipher).length };
     const selectedWindows = WINDOWS.filter(w => windows.find(b => b.id === w.id).enabled).map(w => `${w.start}–${w.end}`);
-    return { equipmentSchedules:equipments.map(e=>({equipmentName:e.equipmentName,bookingSchedule:e.bookingSchedule||null})),token, sourceCreatedAt: input.createdAt || null, sourceVersion: input.version, importedAccounts: sanitized.length, newAccounts: accountChanges.filter(a => a.action === '新增账号').length, updatedAccounts: accountChanges.filter(a => a.action === '更新已有账号').length, retainedAccounts: merged.length - sanitized.length, needsPassword: sanitized.filter(a => !a.passwordCipher).length, enabledAccounts: merged.filter(a => a.enabled).length, enabledWindows: selectedWindows.length, selectedWindows, customDates: Object.keys(dateWindows).length, assignmentDays: Object.keys(assignmentPlans).length, retentionPolicy, dateDetails: [...new Set([...Object.keys(dateWindows), ...Object.keys(assignmentPlans)])].sort().map(date => ({ date, windows: WINDOWS.filter(w => (dateWindows[date] || windows).some(b => b.id === w.id && b.enabled)).map(w => `${w.start}–${w.end}`), accounts: Object.entries(assignmentPlans[date]?.mapping || {}).map(([id, accountId]) => ({ windowId: id, username: merged.find(a => a.id === accountId).username })) })), accountChanges, teamMembers:teamMembers.length, exclusions: exclusions.length, retryPolicy, reviewPolicy, autoActivationPolicy, reviewRebookEnabled, catchUpEnabled, personalAccountId, equipment: equipment.equipmentName, theme, selectionWarning: selectedWindows.length > merged.filter(a => a.enabled).length ? '所选窗口多于可用账号，导入后需补录密码或取消多余窗口才能启动。' : selectedWindows.length ? '' : '未选择预约窗口，导入后请先勾选再启动。', message: '按登录账号合并：同名更新、新账号加入、本机其他账号保留。所选窗口、单日分配、跳过日期、团队人员、本人账号、自动处理已开放计划、重试设置、仪器及主题将替换；执行记录、失败截图和桌面设置保留。导入前自动备份，导入后调度暂停；若开启按计划自动开始，将按暂停等待时间自动恢复。' };
+    return { equipmentSchedules:equipments.map(e=>({equipmentName:e.equipmentName,bookingSchedule:e.bookingSchedule||null})),token, sourceCreatedAt: input.createdAt || null, sourceVersion: input.version, importedAccounts: sanitized.length, newAccounts: accountChanges.filter(a => a.action === '新增账号').length, updatedAccounts: accountChanges.filter(a => a.action === '更新已有账号').length, retainedAccounts: merged.length - sanitized.length, needsPassword: sanitized.filter(a => !a.passwordCipher).length, enabledAccounts: merged.filter(a => a.enabled).length, enabledWindows: selectedWindows.length, selectedWindows, customDates: Object.keys(dateWindows).length, assignmentDays: Object.keys(assignmentPlans).length, retentionPolicy, dateDetails: [...new Set([...Object.keys(dateWindows), ...Object.keys(assignmentPlans)])].sort().map(date => ({ date, windows: WINDOWS.filter(w => (dateWindows[date] || windows).some(b => b.id === w.id && b.enabled)).map(w => `${w.start}–${w.end}`), accounts: Object.entries(assignmentPlans[date]?.mapping || {}).map(([id, accountId]) => ({ windowId: id, username: merged.find(a => a.id === accountId).username })) })), accountChanges, teamMembers:teamMembers.length, exclusions: exclusions.length, retryPolicy, reviewPolicy, autoActivationPolicy, reviewRebookEnabled, catchUpEnabled, personalAccountId, equipment: equipment.equipmentName, theme, selectionWarning: !merged.some(a => a.enabled) ? '请补录密码或启用账号，再启动调度。' : !selectedWindows.length ? '请勾选需要预约的窗口。' : selectedWindows.length > merged.filter(a => a.enabled).length ? '随机分配每个账号最多一个窗口。可在目标日期为多个窗口指定同一账号。' : '', message: '按登录账号合并：同名更新、新账号加入、本机其他账号保留。所选窗口、单日分配、跳过日期、团队人员、本人账号、自动处理已开放计划、重试设置、仪器及主题将替换；执行记录、失败截图和桌面设置保留。导入前自动备份，导入后调度暂停；若开启按计划自动开始，将按暂停等待时间自动恢复。' };
   }
   restore(token) {
     const plan = this.restorePlan;
@@ -230,7 +236,16 @@ class Operations {
     this.store.data.config.equipments = plan.equipments;
     this.store.data.config.dateWindows = plan.dateWindows;
     for (const [date, assignment] of Object.entries(plan.assignmentPlans)) {
-      this.store.data.dailyAssignments[date] = { signature: null, mapping: assignment.mapping, mode: assignment.mode, createdAt: new Date(this.clock()).toISOString() };
+      for (const [key, id] of Object.entries(this.store.data.bindings)) {
+        if (!key.startsWith(date + '|')) continue;
+        const restoredId = assignment.mapping[key.split('|')[1]];
+        if (assignment.mode === 'random' || (restoredId && restoredId !== id)) delete this.store.data.bindings[key];
+      }
+      this.store.data.dailyAssignments[date] = {
+        signature: null, mapping: assignment.mapping, mode: assignment.mode,
+        ...(assignment.mode === 'manual' ? { manualMapping: { ...assignment.mapping } } : {}),
+        createdAt: new Date(this.clock()).toISOString(),
+      };
       this.store.assignment(date);
     }
     this.store.data.assignmentRevision++;

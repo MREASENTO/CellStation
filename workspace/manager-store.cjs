@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { DEFAULT_CAPTCHA_RETRIES, WINDOWS, assignmentWindows, windowsFor, validateDateWindows, validDate, addDays, shanghaiDate, defaults, validateWindows, validateSelection, validateSchedules, shuffleAssignments, validateExclusions, validateRetryPolicy, validateReviewPolicy } = require('./schedule-logic.cjs');
+const { DEFAULT_CAPTCHA_RETRIES, WINDOWS, assignmentWindows, validateDateWindows, validDate, defaults, validateWindows, validateSelection, validateSchedules, shuffleAssignments, validateExclusions, validateRetryPolicy, validateReviewPolicy } = require('./schedule-logic.cjs');
 class ManagerStore {
   constructor(directory, vault = require('./vault.cjs')) {
     fs.mkdirSync(directory, { recursive: true });
@@ -69,18 +69,38 @@ class ManagerStore {
     return JSON.stringify({ windows: assignmentWindows(this.data.config, date), equipments:this.data.config.equipments, accounts: this.data.accounts.map(a => [a.id, a.enabled]), shuffle: this.data.config.shuffleDaily });
   }
   lockedAssignments(date) {
-    return Object.fromEntries(Object.entries(this.data.bindings).filter(([key]) => key.startsWith(date + '|')&&(!this.data.config.equipments.some(e=>e.bookingSchedule?.windows)||assignmentWindows(this.data.config,date).some(w=>w.id===key.split('|')[1]&&w.enabled))).map(([key, id]) => [key.split('|')[1], id]));
+    const allowReuse = this.data.dailyAssignments[date]?.mode === 'manual';
+    const enabledWindows = this.data.config.equipments.some(e=>e.bookingSchedule?.windows)
+      ? new Set(assignmentWindows(this.data.config, date).filter(w=>w.enabled).map(w=>w.id))
+      : null;
+    const locked = {}, reserved = new Set();
+    for (const [key, id] of Object.entries(this.data.bindings)) {
+      if (!key.startsWith(date+'|')) continue;
+      const windowId = key.split('|')[1];
+      if ((enabledWindows && !enabledWindows.has(windowId)) || (!allowReuse && reserved.has(id))) continue;
+      locked[windowId] = id;
+      reserved.add(id);
+    }
+    return locked;
   }
   assignment(date, randomInt) {
     const signature = this.assignmentSignature(date), previous = this.data.dailyAssignments[date], locked = this.lockedAssignments(date);
     if (previous?.signature === signature && Object.entries(locked).every(([key, id]) => previous.mapping[key] === id)) return previous.mapping;
-    const retained = { ...locked }, reserved = new Set(Object.values(locked));
-    // Keep valid, untouched choices when accounts or selected windows change.
-    for (const window of assignmentWindows(this.data.config, date).filter(w => w.enabled && !retained[w.id])) {
+    const windows = assignmentWindows(this.data.config, date);
+    const retained = { ...locked };
+    if (previous?.mode === 'manual') {
+      const chosen = previous.manualMapping || previous.mapping;
+      for (const window of windows.filter(w => w.enabled && !retained[w.id])) {
+        const id = chosen[window.id];
+        if (this.data.accounts.some(a => a.id === id)) retained[window.id] = id;
+      }
+    }
+    const reserved = new Set(Object.values(retained));
+    for (const window of windows.filter(w => w.enabled && !retained[w.id])) {
       const id = previous?.mapping[window.id];
       if (id && !reserved.has(id) && this.data.accounts.some(a => a.id === id && a.enabled)) { retained[window.id] = id; reserved.add(id); }
     }
-    const mapping = shuffleAssignments({ ...this.data.config, windows: assignmentWindows(this.data.config, date) }, this.accounts(), retained, randomInt);
+    const mapping = shuffleAssignments({ ...this.data.config, windows }, this.accounts(), retained, randomInt);
     this.data.dailyAssignments[date] = { ...previous, signature, mapping, mode: previous?.mode || 'auto', manualRevision: previous?.manualRevision || 0, createdAt: new Date().toISOString() };
     this.persist(); return mapping;
   }
@@ -96,22 +116,33 @@ class ManagerStore {
     if (revision !== undefined && revision !== view.revision) throw new Error('此日分配已变化，请刷新后重试');
     return view;
   }
-  saveAssignment(date, mapping, mode, message) {
-    // Explicit user edits supersede automatic bindings, including prepared windows.
-    mapping = Object.fromEntries(Object.entries(mapping).filter(([id]) => assignmentWindows(this.data.config, date).some(w => w.id === id && w.enabled)));
+  saveAssignment(view, mapping, mode, message) {
+    const { date } = view;
+    const windows = assignmentWindows(this.data.config, date);
+    mapping = Object.fromEntries(Object.entries(mapping).filter(([id]) => windows.some(w => w.id === id && w.enabled)));
     const manualRevision = (this.data.dailyAssignments[date]?.manualRevision || 0) + 1;
-    for (const key of Object.keys(this.data.bindings)) if (key.startsWith(date + '|')) delete this.data.bindings[key];
     const selectionRevision = ++this.data.assignmentRevision;
+    const windowRevisions = Object.fromEntries(Object.entries(mapping).filter(([, id]) => id).map(([windowId, id]) => [
+      windowId, id === view.mapping[windowId] ? this.assignmentRevisionFor(date, windowId) : selectionRevision,
+    ]));
+    for (const [key, id] of Object.entries(this.data.bindings)) {
+      if (key.startsWith(date + '|') && (mode === 'random' || mapping[key.split('|')[1]] !== id)) delete this.data.bindings[key];
+    }
     this.data.dailyAssignments[date] = {
-      signature: this.assignmentSignature(date), mapping, mode, manualRevision, selectionRevision,
+      signature: this.assignmentSignature(date), mapping, mode, manualRevision, selectionRevision, windowRevisions,
       manualMapping: { ...mapping }, createdAt: new Date().toISOString(),
     };
     this.event('assignment', message);
     return this.assignmentView(date);
   }
+  assignmentRevisionFor(date, windowId) {
+    const plan = this.data.dailyAssignments[date];
+    if (plan?.windowRevisions) return plan.windowRevisions[windowId] ?? 0;
+    return plan?.selectionRevision ?? plan?.manualRevision ?? 0;
+  }
   replacementAssignment(job) {
     const plan = this.data.dailyAssignments[job.date];
-    const revision = plan?.selectionRevision ?? plan?.manualRevision ?? 0;
+    const revision = this.assignmentRevisionFor(job.date, job.windowId);
     if (!job.windowId || revision <= (job.accountAssignmentRevision ?? 0)) return null;
     const accountId = (plan.manualMapping || plan.mapping)[job.windowId];
     if (!accountId || accountId === job.accountId) return null;
@@ -130,44 +161,49 @@ class ManagerStore {
     const editable = old.windows.filter(w => w.enabled);
     const same = () => editable.every(w => (mapping[w.id] || null) === (old.mapping[w.id] || null));
     if (same()) {
-      const assigned = editable.filter(w => mapping[w.id]);
-      if (assigned.length > 1) { const a = assigned[0].id, b = assigned[1].id; [mapping[a], mapping[b]] = [mapping[b], mapping[a]]; }
-      else if (assigned.length === 1) { const w = assigned[0].id; const other = this.accounts().find(a => a.enabled && a.id !== mapping[w]); if (other) mapping[w] = other.id; }
+      const assigned = editable.find(w => mapping[w.id]);
+      const otherWindow = editable.find(w => w.id !== assigned.id);
+      if (otherWindow) {
+        const a = assigned.id, b = otherWindow.id;
+        [mapping[a], mapping[b]] = [mapping[b], mapping[a]];
+      } else {
+        const other = this.accounts().find(a => a.enabled && a.id !== mapping[assigned.id]);
+        if (other) mapping[assigned.id] = other.id;
+      }
     }
     const changed = !same();
     const message = changed ? `${date} 已重新随机；保存前的任务按新分配准备，其他日期保持原分配` : `${date} 可分配组合只有一种，结果保持不变`;
-    return { ...this.saveAssignment(date, mapping, 'random', message), changed, message };
+    return { ...this.saveAssignment(old, mapping, 'random', message), changed, message };
   }
   setAssignment(date, windowId, accountId, revision, now) {
     const view = this.checkAssignmentEdit(date, revision, now);
     if (!view.windows.some(w => w.id === windowId && w.enabled)) throw new Error('该窗口未选择预约');
     if (!this.accounts().some(a => a.id === accountId && a.enabled && a.hasPassword)) throw new Error('请选择启用且已保存密码的账号');
-    const mapping = { ...view.mapping }, previousId = mapping[windowId];
-    const other = view.windows.find(w => w.enabled && w.id !== windowId && mapping[w.id] === accountId);
-    if (other) mapping[other.id] = previousId || null;
-    mapping[windowId] = accountId;
-    return { ...this.saveAssignment(date, mapping, 'manual', `${date} 账号分配已手动调整${other ? '，两个窗口自动交换' : ''}`), message: other ? '已交换两个窗口的账号，修改已保存' : '账号分配已保存，仅作用于所选目标日期' };
+    const mapping = { ...view.mapping, [windowId]: accountId };
+    return { ...this.saveAssignment(view, mapping, 'manual', `${date} 已更新所选时段的账号`), message: '所选时段的账号已保存' };
   }
   moveAssignment(date, fromId, toId, revision, now) {
     const view = this.checkAssignmentEdit(date, revision, now);
     if (!WINDOWS.some(w => w.id === toId) || !view.windows.some(w => w.id === fromId && w.enabled) || !view.mapping[fromId]) throw new Error('请选择有效的已分配窗口和目标时间段');
     if (fromId === toId) return { ...view, message: '时间段未变化' };
     const mapping = { ...view.mapping }, occupied = view.windows.find(w => w.id === toId).enabled;
-    if (occupied) [mapping[fromId], mapping[toId]] = [mapping[toId] || null, mapping[fromId]];
+    if (occupied) mapping[toId] = mapping[fromId];
     else {
       const windows = view.windows.map(w => ({ id: w.id, enabled: w.id === fromId ? false : w.id === toId ? true : w.enabled }));
       if (!this.data.config.dateWindows[date] && Object.keys(this.data.config.dateWindows).length >= 366) throw new Error('最多保存366天的单日时间段调整');
       validateSelection({ ...this.data.config, windows }, this.data.accounts);
       this.data.config.dateWindows[date] = windows; mapping[toId] = mapping[fromId]; delete mapping[fromId];
     }
-    return { ...this.saveAssignment(date, mapping, 'manual', `${date} 时间段已${occupied ? '交换' : '调整'}；只作用于此目标日期`), message: occupied ? '两个窗口已交换账号，仅作用于此日' : '时间段已调整并保存，其他日期仍使用每日通用窗口' };
+    const message = occupied ? '目标时段的账号已保存' : '时间段已调整并保存';
+    return { ...this.saveAssignment(view, mapping, 'manual', `${date} ${message}`), message };
   }
   resetDateWindows(date, revision, now) {
     const view = this.checkAssignmentEdit(date, revision, now);
     delete this.data.config.dateWindows[date];
-    const retained = Object.fromEntries(Object.entries(view.mapping).filter(([id]) => this.data.config.windows.some(w => w.id === id && w.enabled)));
-    const mapping = shuffleAssignments(this.data.config, this.accounts(), retained);
-    return { ...this.saveAssignment(date, mapping, 'manual', `${date} 已恢复每日通用窗口`), message: '已恢复每日通用窗口，保存前的任务按新分配准备' };
+    const windows = assignmentWindows(this.data.config, date);
+    const retained = Object.fromEntries(Object.entries(view.mapping).filter(([id]) => windows.some(w => w.id === id && w.enabled)));
+    const mapping = shuffleAssignments({ ...this.data.config, windows }, this.accounts(), retained);
+    return { ...this.saveAssignment(view, mapping, 'manual', `${date} 已恢复每日通用窗口`), message: '已恢复每日通用窗口，保存前的任务按新分配准备' };
   }
   async saveAccount(input) {
     
@@ -202,8 +238,7 @@ class ManagerStore {
   }
   setWindows(windows) {
     validateWindows(windows, this.data.accounts);
-    const selected = windows.filter(w => w.enabled).length, count = this.data.accounts.filter(a => a.enabled).length;
-    if (selected > count) throw new Error(`只有${count}个启用账号，最多选择${count}个窗口；请先取消一个窗口再选择其他窗口`);
+    const selected = windows.filter(w => w.enabled).length;
     this.data.config.windows = defaults().windows.map(w => ({ id: w.id, enabled: windows.find(b => b.id === w.id).enabled }));
     this.data.windowSelectionManual = true;
     this.event('config', `预约窗口已保存：${selected}个；每日随机分配，已开始的任务保留原配置`);
