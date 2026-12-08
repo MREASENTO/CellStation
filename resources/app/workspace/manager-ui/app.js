@@ -121,20 +121,26 @@ function render() {
   const enabled = state.accounts.filter(a=>a.enabled);
   $('#nav-account-count').textContent=state.accounts.length;
   $('#enabled-account-count').textContent=`${enabled.length} / 5 已启用`;
-  $('#stat-accounts').textContent=enabled.length; $('#stat-windows').textContent=Math.min(enabled.length,state.config.windows.filter(w=>w.enabled).length);
+  $('#stat-accounts').textContent=enabled.length;
   $('#stat-success').textContent=state.jobs.filter(j=>day(j.releaseAt)===day(state.serverTime)&&['success','already_exists'].includes(j.status)).length;
   $('#equipment-name').textContent=state.config.equipments?.filter(e=>e.enabled).map(e=>e.equipmentName).join(' → ')||state.config.equipment.equipmentName;
   $('#equipment-detail').textContent=`启用 ${state.config.equipments?.filter(e=>e.enabled).length||0} 个设备 · 按列表顺序依次预约 · 备注：cell`;
   $('#equipment-current').textContent='当前：'+state.config.equipment.equipmentName;
   const active = state.jobs.find(j=>j.status==='saving') || state.jobs.find(j=>j.status==='preparing') || state.jobs.find(j=>j.status==='ready') || state.jobs.find(j=>j.status==='retrying') || state.jobs.find(j=>j.status==='prewarm_wait');
   const activeCaption = active?.status==='prewarm_wait' ? '预热未完成 · 等待开放' : active && jobLabel(active);
-  const selectedCount=state.config.windows.filter(w=>w.enabled).length;
-  let caption = state.pendingStart || controlPending ? '启动检测中' : state.config.enabled ? activeCaption || (state.jobs.some(j=>j.review?.state==='checking')?'运行中 · 正在核对':state.jobs.some(j=>j.recovery?.state==='waiting')?'运行中 · 等待网站恢复':state.jobs.some(j=>j.status==='needs_review'&&j.review?.state==='waiting')?'运行中 · 等待自动核对':!selectedCount ? '运行中 · 未选择预约窗口' : selectedCount>enabled.length ? '运行中 · 账号不足' : '运行中 · 等待下次开放') : '已暂停 · 不执行预约';
+  const selected = state.plan.filter(j=>j.selected&&j.equipmentEnabled!==false);
+  const nextDate = plusDays(day(state.serverTime),7);
+  const unassigned = selected.some(j=>j.date===nextDate&&!j.skipped&&!j.available);
+  let caption = state.pendingStart || controlPending ? '启动检测中' : state.config.enabled ? activeCaption || (state.jobs.some(j=>j.review?.state==='checking')?'运行中 · 正在核对':state.jobs.some(j=>j.recovery?.state==='waiting')?'运行中 · 等待网站恢复':state.jobs.some(j=>j.status==='needs_review'&&j.review?.state==='waiting')?'运行中 · 等待自动核对':!selected.length ? '运行中 · 未选择预约窗口' : unassigned ? '运行中 · 有时段待分配' : '运行中 · 等待下次开放') : '已暂停 · 不执行预约';
   $('#persistent-run-status').textContent=caption;$('#persistent-run-status').dataset.active=String(state.config.enabled);
   const chip=$('#running-state'); chip.textContent=caption; chip.className='state-chip '+((state.pendingStart||controlPending)?'checking':state.config.enabled?(active?.status==='saving'?'saving':'running'):'paused');
   const control=$('#control-button'); control.textContent=(state.pendingStart||controlPending)?'取消启动':state.config.enabled?'暂停调度':'启动调度'; control.disabled=false;
   const network=state.operations?.network;
-  const notices=[];if(network==='offline')notices.push('网络已断开，可能影响预约。请检查连接。');if(state.config.enabled&&!selectedCount)notices.push('尚未勾选预约窗口；请在“账号管理 → 时段与分配”中选择。');if(selectedCount>enabled.length)notices.push('所选窗口多于启用账号，未分配的窗口不会执行；请调整窗口或启用更多账号。');$('#runtime-warning').hidden=!notices.length;$('#runtime-warning').textContent=notices.join(' ');
+  const notices=[];
+  if(network==='offline')notices.push('网络已断开，可能影响预约。请检查连接。');
+  if(state.config.enabled&&!selected.length)notices.push('请在“账号管理 → 时段与分配”中选择预约窗口。');
+  if(unassigned)notices.push(`${nextDate} 有时段尚未分配可用账号，可在“时段与分配”中手动指定。`);
+  $('#runtime-warning').hidden=!notices.length;$('#runtime-warning').textContent=notices.join(' ');
   window.cellStationRenderV100?.(state); renderSettings(); renderPersonal(); renderSite(); renderAccounts(); renderTeam(); renderWindows(); renderAssignment(); if(view==='accounts')loadAssignment().catch(e=>toast(e.message,true));
   renderBatchRebooking();
   renderBookingResult();
@@ -293,6 +299,7 @@ $('#add-team').addEventListener('click',()=>editTeam());for(const id of ['close-
 $('#team-form').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget;try{await api('team',{...(f.elements.id.value?{id:f.elements.id.value}:{}),name:f.elements.name.value,profileId:f.elements.profileId.value});$('#team-dialog').close();await refresh();toast('团队人员已保存');}catch(error){toast(error.message,true);}});
 function renderPlan(report) {
   const root = $('#plan-list');
+  $('#stat-windows').textContent = report.assignedWindows ?? 0;
   const collapsed = new Set([...root.querySelectorAll('.plan-group:not([open])')].map(group => group.dataset.windowId));
   root.replaceChildren();
   $('#plan-release-date').textContent = report.releaseDate + ' 开放';
@@ -414,19 +421,18 @@ async function stopBatch(){try{await api('reviews/batch/cancel',{batchId:state.r
 
 let windowSignature;
 function renderWindows() {
-  const root=$('#window-editor'),n=state.accounts.filter(a=>a.enabled).length;
-  const signature=JSON.stringify([state.config.windows,n]);
+  const root=$('#window-editor');
+  const signature=JSON.stringify(state.config.windows);
   if(!dirty.has('windows')&&signature!==windowSignature){
     windowSignature=signature;root.replaceChildren();
     for(const w of state.windows){
       const e=make('div','window-edit'),text=make('div'),label=make('label','window-choice'),check=make('input');
       check.type='checkbox';check.dataset.windowId=w.id;check.checked=Boolean(state.config.windows.find(b=>b.id===w.id)?.enabled);check.setAttribute('aria-label','预约 '+w.start+'–'+w.end);
-      label.append(check,make('strong','',w.start+' — '+w.end));text.append(label,make('p','','四次 × 30 分钟 · 同日使用同一随机账号'));
+      label.append(check,make('strong','',w.start+' — '+w.end));text.append(label,make('p','','四次 × 30 分钟 · 窗口内使用同一账号'));
       const badge=make('strong',check.checked?'good window-choice-state':'muted window-choice-state',check.checked?'已选择':'不预约');
       const slots=make('div','window-slots');for(let i=0;i<4;i++){const rows=state.plan.filter(j=>j.date===state.plan[0]?.date&&j.windowId===w.id);if(rows[i])slots.append(make('span','',rows[i].start+'–'+rows[i].end));}
       check.addEventListener('change',()=>{
         const windows=[...root.querySelectorAll('input[data-window-id]')].map(c=>({id:c.dataset.windowId,enabled:c.checked}));
-        if(windows.filter(b=>b.enabled).length>state.accounts.filter(a=>a.enabled).length){check.checked=false;toast('窗口数量不能超过启用账号数，请先取消原窗口或启用更多账号',true);return;}
         badge.className=check.checked?'good window-choice-state':'muted window-choice-state';badge.textContent=check.checked?'已选择':'不预约';updateWindowCount();
         autosave('windows',()=>api('windows',{windows},'PUT'),0);
       });
@@ -439,7 +445,7 @@ function updateWindowCount(){
   const selected=document.querySelectorAll('#window-editor input:checked').length,n=state.accounts.filter(a=>a.enabled).length;
   $('#window-selection-count').textContent=`已选 ${selected} 个 / 启用 ${n} 个账号`;
   const warning=$('#window-selection-warning');warning.hidden=selected>0&&selected<=n;
-  warning.textContent=selected>n?`所选窗口多于启用账号，请取消多余窗口或启用更多账号。未分配到账号的窗口不会执行。`:n?'请勾选至少一个窗口后启动预约。':'请先在账号管理启用账号，再勾选预约窗口。';
+  warning.textContent=!n?'请先在账号管理启用账号。':selected>n?'随机分配每个账号最多一个窗口。可在下方为剩余窗口手动选择账号。':'请勾选至少一个窗口后启动预约。';
 }
 
 let assignmentState, assignmentLoadKey, assignmentRequest=0, assignmentRenderKey;
@@ -456,10 +462,12 @@ function renderAssignment(force=false){
   if(!state)return;
   const date=$('#assignment-date');date.removeAttribute('min');date.removeAttribute('max');
   const current=assignmentState;if(!current||current.date!==date.value)return;
-  const key=JSON.stringify([current,state.accounts]);if(!force&&(key===assignmentRenderKey||dirty.has('assignment')))return;assignmentRenderKey=key;
+  const key=JSON.stringify([current,state.accounts]);
+  if(!force&&(key===assignmentRenderKey||[...dirty].some(k=>k.startsWith(`assignment:${current.date}:`))))return;
+  assignmentRenderKey=key;
   const root=$('#assignment-table');root.replaceChildren();const selected=current.windows.filter(w=>w.enabled);
-  $('#assignment-summary').textContent=`${current.date} 使用仪器 · ${selected.length}个窗口 · ${current.customWindows?'此日自定义窗口':'每日通用窗口'} · ${{auto:'每日随机',random:'已重新随机',manual:'已手动调整'}[current.mode]||'每日随机'} · 随时可调整`;
-  $('#reset-date-windows').hidden=!current.customWindows;$('#reset-date-windows').disabled=false;$('#reset-date-windows').title='';$('#rerandomize-accounts').disabled=!selected.length;
+  $('#assignment-summary').textContent=`${current.date} 使用仪器 · ${selected.length}个窗口 · ${current.customWindows?'此日自定义窗口':'每日通用窗口'} · ${{auto:'每日随机',random:'已重新随机',manual:'已手动调整'}[current.mode]||'每日随机'}`;
+  $('#reset-date-windows').hidden=!current.customWindows;$('#reset-date-windows').disabled=false;$('#reset-date-windows').title='';$('#rerandomize-accounts').disabled=!selected.length||!state.accounts.some(a=>a.enabled);
   for(const w of state.windows.filter(w=>current.windows.some(b=>b.id===w.id&&b.enabled))){
     const timing=[...new Set((current.deviceWindows||[]).flatMap(e=>e.windows.filter(x=>x.id===w.id&&x.enabled).map(x=>e.equipmentName+' '+x.start+'–'+x.end)))].join(' / ')||w.start+'–'+w.end;
     const row=make('tr'),isSelected=current.windows.some(b=>b.id===w.id&&b.enabled);
@@ -467,9 +475,14 @@ function renderAssignment(force=false){
     const missing=make('option','','未分配账号');missing.value='';missing.disabled=true;owner.append(missing);
     for(const a of state.accounts.filter(a=>a.enabled||a.id===current.mapping[w.id])){const option=make('option','',(a.owner||'未备注使用人')+' / '+a.username);option.value=a.id;option.disabled=!a.enabled||!a.hasPassword;owner.append(option);}
     owner.value=current.mapping[w.id]||'';owner.disabled=!isSelected;
-    owner.addEventListener('change',()=>{const accountId=owner.value,at=current.date;autosave('assignment',()=>changeAssignment('account',{date:at,windowId:w.id,accountId}),0);});
+    owner.addEventListener('change',()=>{
+      const accountId=owner.value,at=current.date;
+      autosave(`assignment:${at}:${w.id}`,()=>changeAssignment('account',{date:at,windowId:w.id,accountId}),0);
+    });
     const accountCell=make('td');accountCell.append(owner);
-    row.append(make('td','',timing),accountCell,make('td','good',current.mapping[w.id]?'已分配':'请启用账号'));root.append(row);
+    const account=state.accounts.find(a=>a.id===current.mapping[w.id]);
+    const ready=account?.enabled&&account.hasPassword;
+    row.append(make('td','',timing),accountCell,make('td',ready?'good':'muted',ready?'已分配':account?'账号不可用':'待分配'));root.append(row);
   }
   if(!root.children.length){const row=make('tr'),cell=make('td','','请先在上方勾选每日预约窗口');cell.colSpan=3;row.append(cell);root.append(row);}
 }
@@ -692,6 +705,7 @@ function renderSummary(report) {
 }
 
 function showDailyPlaceholder(message) {
+  $('#stat-windows').textContent = '—';
   $('#plan-release-date').textContent = '';
   $('#plan-list').replaceChildren(make('p','plan-empty muted',message));
   $('#plan-summary').hidden = true;

@@ -99,7 +99,7 @@ async function createManager(options = {}) {
             id: historyJobId,
             job: Object.hasOwn(store.data.jobs, historyJobId) ? store.data.jobs[historyJobId] : null,
           } : undefined;
-          return send(200, { application: 'cellstation-manager', desktop: Boolean(options.desktop), pendingStart, desktopSettings: options.desktopIntegration?.status() || null, operations: operations?.publicState(), siteAppointments:siteAppointments?.publicState(), autoActivation:autoActivation?.publicState(), wechat: wechat?.publicState(), updates: options.updater?.publicState(), csrfToken: csrf, serverTime: clock(), config: store.data.config, accounts: store.accounts(), windows: WINDOWS, plan, jobs, historySelection, scheduledSessions:worker.sessionState?.()||null, rebookingBatch:reviews.batchState?.()||null, rebookingCounts:reviews.batchCounts?.()||{}, events: store.data.events, bindings: store.data.bindings, assignmentRevision: store.data.assignmentRevision, version: '3.1.2' });
+          return send(200, { application: 'cellstation-manager', desktop: Boolean(options.desktop), pendingStart, desktopSettings: options.desktopIntegration?.status() || null, operations: operations?.publicState(), siteAppointments:siteAppointments?.publicState(), autoActivation:autoActivation?.publicState(), wechat: wechat?.publicState(), updates: options.updater?.publicState(), csrfToken: csrf, serverTime: clock(), config: store.data.config, accounts: store.accounts(), windows: WINDOWS, plan, jobs, historySelection, scheduledSessions:worker.sessionState?.()||null, rebookingBatch:reviews.batchState?.()||null, rebookingCounts:reviews.batchCounts?.()||{}, events: store.data.events, bindings: store.data.bindings, assignmentRevision: store.data.assignmentRevision, version: '3.1.3' });
         }
         if (req.method === 'PUT' && url.pathname === '/api/wechat') return send(200, await wechat.update(await body(req)));
         if (req.method === 'POST' && url.pathname === '/api/wechat/test') { await body(req); return send(200, await wechat.test()); }
@@ -256,7 +256,7 @@ async function createManager(options = {}) {
           if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || shanghaiDate(Date.parse(date + 'T00:00:00+08:00')) !== date) throw new Error('日期无效');
           const mapping = store.assignment(date);
           const jobs = generateJobs(store.data.config, store.accounts(), addDays(date, -7), 1, true).map(job => {
-            const id = store.data.bindings[`${date}|${job.windowId}`] || mapping[job.windowId] || null;
+            const id = mapping[job.windowId] || null;
             const account = store.accounts().find(a => a.id === id);
             return { ...job, accountId: id, accountLabel: account?.owner || account?.username || '未分配账号', accountOwner: account?.owner || '', available: Boolean(job.equipmentEnabled && job.selected && account?.enabled && !job.skipped) };
           });
